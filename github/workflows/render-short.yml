@@ -17,7 +17,7 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install FFmpeg & edge-tts
+      - name: Install FFmpeg & dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg
           pip install edge-tts requests
@@ -28,8 +28,16 @@ jobs:
           ${{ toJson(github.event.client_payload) }}
           EOF
 
-      - name: Build MP4 video
+      - name: Build animated MP4 with music
+        env:
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
         run: python scripts/render_video.py payload.json
+
+      - name: Send finished video to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python scripts/send_telegram.py payload.json output/final_9x16.mp4
 
       - name: Upload MP4 artifact
         uses: actions/upload-artifact@v4
