@@ -61,4 +61,19 @@ def main():
         resp = requests.post(
             url,
             data={
-                "chat_id": chat
+                "chat_id": chat_id,
+                "caption": caption,
+                "supports_streaming": "true",
+            },
+            files={"video": (os.path.basename(mp4_path), f, "video/mp4")},
+            timeout=120,
+        )
+
+    if resp.status_code != 200:
+        raise RuntimeError(f"Telegram sendVideo failed ({resp.status_code}): {resp.text}")
+
+    print("Sent video to Telegram successfully:", caption)
+
+
+if __name__ == "__main__":
+    main()
