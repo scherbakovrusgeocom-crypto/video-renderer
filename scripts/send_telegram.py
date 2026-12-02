@@ -26,12 +26,18 @@ def _get_duration(mp4_path):
     return "n/a"
 
 
+def _resolve_paths(arg1, arg2):
+    a1, a2 = arg1.strip(), arg2.strip()
+    if a1.lower().endswith(".mp4") or a2.lower().endswith(".json"):
+        return a1, a2
+    return a2, a1
+
+
 def main():
     if len(sys.argv) < 3:
-        raise RuntimeError("Usage: python3 scripts/send_telegram.py <payload.json> <output.mp4>")
+        raise RuntimeError("Usage: python3 scripts/send_telegram.py <output.mp4> <payload.json>")
 
-    payload_path = sys.argv[1]
-    mp4_path = sys.argv[2]
+    mp4_path, payload_path = _resolve_paths(sys.argv[1], sys.argv[2])
 
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
@@ -41,8 +47,10 @@ def main():
     if not os.path.exists(mp4_path) or os.path.getsize(mp4_path) < 1024:
         raise RuntimeError(f"MP4 file not found or empty: {mp4_path}")
 
-    with open(payload_path, "r", encoding="utf-8") as f:
-        payload = json.load(f)
+    payload = {}
+    if os.path.exists(payload_path):
+        with open(payload_path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
 
     scenario = payload.get("scenario") if isinstance(payload.get("scenario"), dict) else {}
     title = scenario.get("title") or payload.get("source_input") or "Видео"
