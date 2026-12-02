@@ -1,0 +1,197 @@
+import asyncio
+import json
+import subprocess
+import sys
+from pathlib import Path
+import edge_tts
+
+from fetch_media import prepare_scene_media
+
+WORK_DIR = Path("work")
+OUT_DIR = Path("output")
+MUSIC_DIR = Path("assets/music")
+WORK_DIR.mkdir(exist_ok=True)
+OUT_DIR.mkdir(exist_ok=True)
+
+
+def get_duration(path: Path) -> float:
+    out = subprocess.check_output([
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(path)
+    ]).decode().strip()
+    return max(1.5, float(out))
+
+
+async def synth_voice(text: str, out_mp3: Path):
+    comm = edge_tts.Communicate(text=text, voice="ru-RU-DmitryNeural")
+    await comm.save(str(out_mp3))
+
+
+def escape_drawtext(txt: str) -> str:
+    return (
+        txt.replace("\\", "\\\\")
+           .replace(":", "\\:")
+           .replace("'", "")
+           .replace("\n", " ")
+    )
+
+
+def render_animated_scene(img_path: Path, mp3_path: Path, caption: str, idx: int, out_mp4: Path) -> float:
+    dur = get_duration(mp3_path)
+    fps = 30
+    frames = max(int(dur * fps), fps)
+    cap = escape_drawtext(caption[:58])
+
+    # Чередуем плавное «оживление» картинки: наезд камеры или панорама
+    if idx % 2 == 1:
+        motion_filter = f"zoompan=z='min(zoom+0.0012,1.18)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}"
+    else:
+        motion_filter = f"zoompan=z='1.12':x='(iw-iw/zoom)*on/{frames}':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps={fps}"
+
+    vf = (
+        "scale=1600:2844:force_original_aspect_ratio=increase,"
+        "crop=1600:2844,"
+        f"{motion_filter},"
+        "setsar=1,"
+        f"drawtext=text='{cap}':fontcolor=white:fontsize=50:"
+        "box=1:boxcolor=black@0.65:boxborderw=18:x=(w-text_w)/2:y=250"
+    )
+
+    subprocess.run([
+        "ffmpeg", "-y",
+        "-loop", "1", "-i", str(img_path),
+        "-i", str(mp3_path),
+        "-t", f"{dur:.2f}",
+        "-vf", vf,
+        "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k",
+        "-shortest",
+        str(out_mp4)
+    ], check=True)
+    return dur
+
+
+def concat_with_crossfade(clips: list[Path], durations: list[float], out_video: Path):
+    if len(clips) == 1:
+        subprocess.run(["ffmpeg", "-y", "-i", str(clips[0]), "-c", "copy", str(out_video)], check=True)
+        return
+
+    fade = 0.35
+    inputs = []
+    for c in clips:
+        inputs.extend(["-i", str(c)])
+
+    # Каскадный xfade по видео и acrossfade по аудио
+    v_filters = []
+    a_filters = []
+    offset = max(0.5, durations[0] - fade)
+
+    prev_v = "[0:v]"
+    prev_a = "[0:a]"
+    for i in range(1, len(clips)):
+        next_v = f"[{i}:v]"
+        next_a = f"[{i}:a]"
+        out_v = f"[v{i}]" if i < len(clips) - 1 else "[vout]"
+        out_a = f"[a{i}]" if i < len(clips) - 1 else "[aout]"
+
+        v_filters.append(f"{prev_v}{next_v}xfade=transition=fade:duration={fade}:offset={offset:.2f}{out_v}")
+        a_filters.append(f"{prev_a}{next_a}acrossfade=d={fade}{out_a}")
+
+        prev_v = out_v
+        prev_a = out_a
+        if i < len(clips) - 1:
+            offset += max(0.5, durations[i] - fade)
+
+    fc = ";".join(v_filters + a_filters)
+    subprocess.run([
+        "ffmpeg", "-y", *inputs,
+        "-filter_complex", fc,
+        "-map", "[vout]", "-map", "[aout]",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k",
+        str(out_video)
+    ], check=True)
+
+
+def pick_music_file(mood: str) -> Path | None:
+    if not MUSIC_DIR.exists():
+        return None
+    candidates = []
+    if mood:
+        for ext in ("*.mp3", "*.wav", "*.m4a", "*.ogg"):
+            candidates.extend(MUSIC_DIR.glob(f"*{mood}*{ext}"))
+            candidates.extend((MUSIC_DIR / mood).glob(ext) if (MUSIC_DIR / mood).exists() else [])
+    if not candidates:
+        for ext in ("*.mp3", "*.wav", "*.m4a", "*.ogg"):
+            candidates.extend(MUSIC_DIR.glob(ext))
+    return candidates[0] if candidates else None
+
+
+def mix_background_music(video_in: Path, music_file: Path | None, video_out: Path):
+    if not music_file or not music_file.exists():
+        subprocess.run(["ffmpeg", "-y", "-i", str(video_in), "-c", "copy", str(video_out)], check=True)
+        return
+
+    dur = get_duration(video_in)
+    # Подмешиваем фоновую музыку тихо (-20 dB) с плавным затуханием в конце
+    fade_out_start = max(0.5, dur - 1.5)
+    fc = (
+        f"[1:a]aloop=loop=-1:size=2e+09,atrim=0:{dur:.2f},"
+        f"volume=0.12,afade=t=out:st={fade_out_start:.2f}:d=1.5[bgm];"
+        f"[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+    )
+    subprocess.run([
+        "ffmpeg", "-y",
+        "-i", str(video_in),
+        "-i", str(music_file),
+        "-filter_complex", fc,
+        "-map", "0:v", "-map", "[aout]",
+        "-c:v", "copy",
+        "-c:a", "aac", "-b:a", "128k",
+        str(video_out)
+    ], check=True)
+
+
+async def main():
+    payload_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("payload.json")
+    data = json.loads(payload_path.read_text(encoding="utf-8"))
+    scenario = data.get("scenario", data)
+    media_urls = data.get("media_urls", [])
+    scenes = scenario.get("scenes", [])
+    mood = scenario.get("music_mood", "")
+
+    if not scenes:
+        raise RuntimeError("В сценарии нет сцен")
+
+    clips = []
+    durations = []
+
+    for idx, sc in enumerate(scenes, start=1):
+        voice_text = sc.get("voiceover") or sc.get("caption") or "Смотри детали"
+        caption_text = sc.get("caption") or ""
+        mp3_path = WORK_DIR / f"s_{idx}.mp3"
+        mp4_path = WORK_DIR / f"s_{idx}.mp4"
+
+        await synth_voice(voice_text, mp3_path)
+        img_path = prepare_scene_media(sc, idx, media_urls, WORK_DIR)
+        dur = render_animated_scene(img_path, mp3_path, caption_text, idx, mp4_path)
+
+        clips.append(mp4_path)
+        durations.append(dur)
+
+    merged_video = WORK_DIR / "merged.mp4"
+    final_video = OUT_DIR / "final_9x16.mp4"
+
+    concat_with_crossfade(clips, durations, merged_video)
+    music_file = pick_music_file(mood)
+    mix_background_music(merged_video, music_file, final_video)
+
+    print("Готово:", final_video.resolve())
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
