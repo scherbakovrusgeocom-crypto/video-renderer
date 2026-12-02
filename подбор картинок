@@ -1,0 +1,99 @@
+import os
+import subprocess
+from pathlib import Path
+import requests
+
+
+def make_styled_card(text_label: str, idx: int, out_path: Path, palette: tuple[str, str]):
+    c1, c2 = palette
+    safe_txt = (
+        text_label.replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "")
+        .replace("\n", " ")[:48]
+    )
+    # Создаем атмосферный градиентный кадр 1080x1920 с мягкой текстурой и подписью сцены
+    expr = (
+        f"color=c={c1}:s=1080x1920:d=1[bg];"
+        f"color=c={c2}:s=1080x960:d=1[top];"
+        f"[bg][top]overlay=0:0,geq=lum='p(X,Y)+12*sin(X/45)*cos(Y/60)':cb='128':cr='128',"
+        f"drawtext=text='{safe_txt}':fontcolor=white@0.85:fontsize=40:"
+        f"box=1:boxcolor=black@0.45:boxborderw=14:x=(w-text_w)/2:y=(h-text_h)/2[out]"
+    )
+    subprocess.run([
+        "ffmpeg", "-y",
+        "-f", "lavfi", "-i", f"color=c={c1}:s=1080x1920:d=1",
+        "-f", "lavfi", "-i", f"color=c={c2}:s=1080x960:d=1",
+        "-filter_complex",
+        f"[0:v][1:v]overlay=0:0,geq=lum='p(X,Y)+10*sin(X/50)*cos(Y/50)':cb='128':cr='128',"
+        f"drawtext=text='{safe_txt}':fontcolor=white@0.8:fontsize=38:"
+        f"box=1:boxcolor=black@0.45:boxborderw=14:x=(w-text_w)/2:y=(h-text_h)/2",
+        "-frames:v", "1",
+        str(out_path)
+    ], check=True)
+
+
+def fetch_pexels_photo(query: str, dest: Path) -> bool:
+    api_key = os.getenv("PEXELS_API_KEY", "").strip()
+    if not api_key or not query:
+        return False
+    try:
+        resp = requests.get(
+            "https://api.pexels.com/v1/search",
+            headers={"Authorization": api_key},
+            params={"query": query, "per_page": 3, "orientation": "portrait"},
+            timeout=20,
+        )
+        resp.raise_for_status()
+        photos = resp.json().get("photos") or []
+        if not photos:
+            return False
+        img_url = photos[0]["src"].get("large2x") or photos[0]["src"].get("large")
+        if not img_url:
+            return False
+        img_resp = requests.get(img_url, timeout=25)
+        img_resp.raise_for_status()
+        dest.write_bytes(img_resp.content)
+        return True
+    except Exception as exc:
+        print(f"[fetch_media] Pexels не сработал для '{query}': {exc}")
+        return False
+
+
+def download_url(url: str, dest: Path) -> bool:
+    try:
+        resp = requests.get(url, timeout=25)
+        resp.raise_for_status()
+        if len(resp.content) < 500:
+            return False
+        dest.write_bytes(resp.content)
+        return True
+    except Exception as exc:
+        print(f"[fetch_media] Не удалось скачать {url}: {exc}")
+        return False
+
+
+def prepare_scene_media(scene: dict, idx: int, media_urls: list[str], work_dir: Path) -> Path:
+    out_img = work_dir / f"scene_img_{idx}.jpg"
+
+    # 1. Если пользователь передал свои ссылки (в т.ч. с Google Диска)
+    if media_urls:
+        url = media_urls[(idx - 1) % len(media_urls)]
+        if download_url(url, out_img):
+            return out_img
+
+    # 2. Пробуем автоподбор через Pexels API (если добавлен секрет PEXELS_API_KEY)
+    visual_prompt = (scene.get("visual_prompt") or scene.get("caption") or "fishing river nature").strip()
+    if fetch_pexels_photo(visual_prompt, out_img):
+        return out_img
+
+    # 3. Запасной стилизованный кадр 1080x1920 без водяных знаков
+    palettes = [
+        ("#0f2027", "#2c5364"),
+        ("#141e30", "#243b55"),
+        ("#1f2933", "#3e4c59"),
+        ("#1b262c", "#0f4c75"),
+    ]
+    label = scene.get("caption") or f"СЦЕНА {idx}"
+    make_styled_card(label, idx, out_img, palettes[(idx - 1) % len(palettes)])
+    return out_img
