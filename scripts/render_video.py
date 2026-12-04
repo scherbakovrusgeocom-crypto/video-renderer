@@ -5,27 +5,19 @@ import subprocess
 import sys
 from pathlib import Path
 
+from audio_mixer import mix_background_ambience
 from media_fetcher import expand_raw_topic_via_ranvik, prepare_scene_assets
 from voice_and_subs import (
     clean_speech_text,
     escape_drawtext,
     make_scene_audio,
     probe_duration,
+    sanitize_subtitle_text,
     wrap_caption,
 )
 
 MIN_TARGET_SEC = 42.0
 MAX_TARGET_SEC = 58.0
-
-
-def _sanitize_subtitle(text: str, fallback: str = "") -> str:
-    s = str(text or "").replace("ё", "е").replace("Ё", "Е")
-    # Оставляем кириллицу, латиницу, цифры и базовую пунктуацию, чтобы шрифт не рисовал квадраты
-    s = re.sub(r"[^0-9A-Za-zА-Яа-я\s.,!?:;\-–—…\"'()]", " ", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    if not s and fallback:
-        return _sanitize_subtitle(fallback, "")
-    return s
 
 
 def run_cmd(cmd: list[str]):
@@ -52,7 +44,7 @@ def _build_scenes_40_59s(payload: dict) -> tuple[list[dict], str]:
         if not isinstance(sc, dict):
             continue
         vo = clean_speech_text(sc.get("voiceover") or sc.get("caption") or "")
-        cap = _sanitize_subtitle(sc.get("caption") or vo, fallback=title)
+        cap = sanitize_subtitle_text(sc.get("caption") or vo, fallback=title)
         vp = clean_speech_text(sc.get("visual_prompt") or cap or vo)
         norm_vo = re.sub(r"\W+", " ", vo.lower()).strip()
         if norm_vo and norm_vo in seen_vo:
@@ -77,9 +69,14 @@ def _build_scenes_40_59s(payload: dict) -> tuple[list[dict], str]:
         if not parts:
             parts = [title]
         for p in parts[:6]:
+            norm_p = re.sub(r"\W+", " ", p.lower()).strip()
+            if norm_p and norm_p in seen_vo:
+                continue
+            if norm_p:
+                seen_vo.add(norm_p)
             scenes.append({
                 "duration_sec": 8.0,
-                "caption": _sanitize_subtitle(p[:60], fallback=title),
+                "caption": sanitize_subtitle_text(p[:60], fallback=title),
                 "voiceover": p[:260],
                 "visual_prompt": p[:260],
             })
@@ -103,8 +100,11 @@ def _render_scene(scene: dict, idx: int, asset: dict, work_dir: Path, fallback_t
     actual_dur = make_scene_audio(scene.get("voiceover") or fallback_title, voice_wav, min_dur)
     actual_dur = min(actual_dur, 15.0)
 
-    clean_cap = _sanitize_subtitle(scene.get("caption") or scene.get("voiceover") or fallback_title, fallback=fallback_title)
-    cap_wrapped = wrap_caption(clean_cap, max_chars=24, max_lines=2)
+    clean_cap = sanitize_subtitle_text(
+        scene.get("caption") or scene.get("voiceover") or fallback_title,
+        fallback=fallback_title,
+    )
+    cap_wrapped = wrap_caption(clean_cap, max_chars=23, max_lines=2)
     cap_esc = escape_drawtext(cap_wrapped)
     fps = 30
     out_clip = str(work_dir / f"scene_{idx}.mp4")
@@ -251,9 +251,17 @@ def main():
         clip, dur = _render_scene(sc, i, assets[i], work_dir, title)
         entries.append((clip, dur))
 
-    _concat_clips(entries, output_mp4, work_dir)
-    final_dur = probe_duration(output_mp4, fallback=0.0)
-    print(f"Rendered successfully: {output_mp4} (duration={final_dur:.2f}s, scenes={len(entries)})")
+    raw_merged = str(work_dir / "merged_raw.mp4")
+    _concat_clips(entries, raw_merged, work_dir)
+    final_dur = probe_duration(raw_merged, fallback=sum(d for _, d in entries))
+
+    bg_audio = str(payload.get("bg_audio_path") or os.getenv("BG_AUDIO_PATH") or "").strip()
+    mixed_path = mix_background_ambience(raw_merged, output_mp4, final_dur, work_dir, bg_audio_path=bg_audio)
+    if mixed_path != output_mp4 and os.path.exists(mixed_path):
+        os.replace(mixed_path, output_mp4)
+
+    actual_out_dur = probe_duration(output_mp4, fallback=final_dur)
+    print(f"Rendered successfully: {output_mp4} (duration={actual_out_dur:.2f}s, scenes={len(entries)})")
 
 
 if __name__ == "__main__":
