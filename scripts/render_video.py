@@ -18,6 +18,16 @@ MIN_TARGET_SEC = 42.0
 MAX_TARGET_SEC = 58.0
 
 
+def _sanitize_subtitle(text: str, fallback: str = "") -> str:
+    s = str(text or "").replace("ё", "е").replace("Ё", "Е")
+    # Оставляем кириллицу, латиницу, цифры и базовую пунктуацию, чтобы шрифт не рисовал квадраты
+    s = re.sub(r"[^0-9A-Za-zА-Яа-я\s.,!?:;\-–—…\"'()]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s and fallback:
+        return _sanitize_subtitle(fallback, "")
+    return s
+
+
 def run_cmd(cmd: list[str]):
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0:
@@ -37,12 +47,18 @@ def _build_scenes_40_59s(payload: dict) -> tuple[list[dict], str]:
             title = clean_speech_text(expanded_llm.get("title") or title)
 
     scenes = []
+    seen_vo = set()
     for sc in raw_scenes:
         if not isinstance(sc, dict):
             continue
         vo = clean_speech_text(sc.get("voiceover") or sc.get("caption") or "")
-        cap = clean_speech_text(sc.get("caption") or sc.get("voiceover") or title)
+        cap = _sanitize_subtitle(sc.get("caption") or vo, fallback=title)
         vp = clean_speech_text(sc.get("visual_prompt") or cap or vo)
+        norm_vo = re.sub(r"\W+", " ", vo.lower()).strip()
+        if norm_vo and norm_vo in seen_vo:
+            continue
+        if norm_vo:
+            seen_vo.add(norm_vo)
         try:
             dur = float(sc.get("duration_sec")) if sc.get("duration_sec") is not None else 8.0
         except Exception:
@@ -51,7 +67,7 @@ def _build_scenes_40_59s(payload: dict) -> tuple[list[dict], str]:
         if vo or cap:
             scenes.append({
                 "duration_sec": dur,
-                "caption": cap[:90],
+                "caption": cap[:70],
                 "voiceover": (vo or cap)[:280],
                 "visual_prompt": vp[:300],
             })
@@ -63,28 +79,22 @@ def _build_scenes_40_59s(payload: dict) -> tuple[list[dict], str]:
         for p in parts[:6]:
             scenes.append({
                 "duration_sec": 8.0,
-                "caption": p[:70],
+                "caption": _sanitize_subtitle(p[:60], fallback=title),
                 "voiceover": p[:260],
                 "visual_prompt": p[:260],
             })
 
-    expanded = list(scenes)
-    idx = 0
-    while sum(float(s["duration_sec"]) for s in expanded) < MIN_TARGET_SEC and len(expanded) < 8:
-        expanded.append(dict(scenes[idx % len(scenes)]))
-        idx += 1
-
-    total = sum(float(s["duration_sec"]) for s in expanded)
-    if total < MIN_TARGET_SEC and expanded:
-        add_each = (MIN_TARGET_SEC - total) / len(expanded)
-        for s in expanded:
-            s["duration_sec"] = min(14.0, float(s["duration_sec"]) + add_each)
-    elif total > MAX_TARGET_SEC and expanded:
+    total = sum(float(s["duration_sec"]) for s in scenes)
+    if total < MIN_TARGET_SEC and scenes:
+        add_each = (MIN_TARGET_SEC - total) / len(scenes)
+        for s in scenes:
+            s["duration_sec"] = min(14.0, round(float(s["duration_sec"]) + add_each, 1))
+    elif total > MAX_TARGET_SEC and scenes:
         scale = (MAX_TARGET_SEC - 2.0) / total
-        for s in expanded:
+        for s in scenes:
             s["duration_sec"] = max(5.0, round(float(s["duration_sec"]) * scale, 1))
 
-    return expanded[:8], title
+    return scenes[:8], title
 
 
 def _render_scene(scene: dict, idx: int, asset: dict, work_dir: Path, fallback_title: str) -> tuple[str, float]:
@@ -93,7 +103,8 @@ def _render_scene(scene: dict, idx: int, asset: dict, work_dir: Path, fallback_t
     actual_dur = make_scene_audio(scene.get("voiceover") or fallback_title, voice_wav, min_dur)
     actual_dur = min(actual_dur, 15.0)
 
-    cap_wrapped = wrap_caption(scene.get("caption") or scene.get("voiceover") or fallback_title, max_chars=23, max_lines=2)
+    clean_cap = _sanitize_subtitle(scene.get("caption") or scene.get("voiceover") or fallback_title, fallback=fallback_title)
+    cap_wrapped = wrap_caption(clean_cap, max_chars=24, max_lines=2)
     cap_esc = escape_drawtext(cap_wrapped)
     fps = 30
     out_clip = str(work_dir / f"scene_{idx}.mp4")
@@ -103,7 +114,7 @@ def _render_scene(scene: dict, idx: int, asset: dict, work_dir: Path, fallback_t
             "scale=1080:1920:force_original_aspect_ratio=increase,"
             "crop=1080:1920,"
             "setsar=1,"
-            f"drawtext=text='{cap_esc}':fontcolor=white:fontsize=52:line_spacing=12:"
+            f"drawtext=text='{cap_esc}':fontcolor=white:fontsize=48:line_spacing=12:"
             "box=1:boxcolor=black@0.68:boxborderw=20:x=(w-text_w)/2:y=h*0.72"
         )
         run_cmd([
@@ -141,7 +152,7 @@ def _render_scene(scene: dict, idx: int, asset: dict, work_dir: Path, fallback_t
         "scale=1620:2880,"
         f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={frames}:s=1080x1920:fps={fps},"
         "setsar=1,"
-        f"drawtext=text='{cap_esc}':fontcolor=white:fontsize=52:line_spacing=12:"
+        f"drawtext=text='{cap_esc}':fontcolor=white:fontsize=48:line_spacing=12:"
         "box=1:boxcolor=black@0.68:boxborderw=20:x=(w-text_w)/2:y=h*0.72"
     )
     run_cmd([
