@@ -36,14 +36,17 @@ jobs:
         run: |
           mkdir -p work
           printf '%s\n' "$PAYLOAD_JSON" > work/payload.json
-          cat work/payload.json
 
       - name: Render vertical video
+        env:
+          RANVIK_API_KEY: ${{ secrets.RANVIK_API_KEY }}
+          RANVIK_VIDEO_MODEL: "gemini-omni-flash-1-2"
+          RANVIK_LLM_MODEL: "gpt-4o-mini"
+          RANVIK_AI_SCENES: "2"
         run: python3 scripts/render_video.py work/payload.json work/output.mp4
 
       - name: Send rendered video to Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
         run: python3 scripts/send_telegram.py work/output.mp4 work/payload.json
