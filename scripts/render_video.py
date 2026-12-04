@@ -5,7 +5,16 @@ import subprocess
 import sys
 from pathlib import Path
 
-from audio_mixer import mix_background_ambience
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+try:
+    from audio_mixer import mix_background_ambience
+except Exception as exc:
+    print(f"[render_video] audio_mixer unavailable ({exc}), continuing without extra mix")
+    mix_background_ambience = None
+
 from media_fetcher import expand_raw_topic_via_ranvik, prepare_scene_assets
 from voice_and_subs import (
     clean_speech_text,
@@ -255,10 +264,13 @@ def main():
     _concat_clips(entries, raw_merged, work_dir)
     final_dur = probe_duration(raw_merged, fallback=sum(d for _, d in entries))
 
-    bg_audio = str(payload.get("bg_audio_path") or os.getenv("BG_AUDIO_PATH") or "").strip()
-    mixed_path = mix_background_ambience(raw_merged, output_mp4, final_dur, work_dir, bg_audio_path=bg_audio)
-    if mixed_path != output_mp4 and os.path.exists(mixed_path):
-        os.replace(mixed_path, output_mp4)
+    if callable(mix_background_ambience):
+        bg_audio = str(payload.get("bg_audio_path") or os.getenv("BG_AUDIO_PATH") or "").strip()
+        mixed_path = mix_background_ambience(raw_merged, output_mp4, final_dur, work_dir, bg_audio_path=bg_audio)
+        if mixed_path != output_mp4 and os.path.exists(mixed_path):
+            os.replace(mixed_path, output_mp4)
+    elif os.path.exists(raw_merged):
+        os.replace(raw_merged, output_mp4)
 
     actual_out_dur = probe_duration(output_mp4, fallback=final_dur)
     print(f"Rendered successfully: {output_mp4} (duration={actual_out_dur:.2f}s, scenes={len(entries)})")
