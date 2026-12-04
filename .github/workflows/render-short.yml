@@ -24,11 +24,8 @@ jobs:
 
       - name: Install Python dependencies
         run: |
-          if [ -f "requirements.txt" ]; then
-            pip install -r requirements.txt
-          else
-            pip install edge-tts requests pillow
-          fi
+          pip install --upgrade pip
+          pip install "edge-tts>=6.1.12" "requests>=2.31.0" "pillow>=10.0.0" "gTTS>=2.5.0"
 
       - name: Save dispatch payload
         env:
@@ -36,13 +33,16 @@ jobs:
         run: |
           mkdir -p work
           printf '%s\n' "$PAYLOAD_JSON" > work/payload.json
+          cat work/payload.json
 
       - name: Render vertical video
         env:
+          PYTHONPATH: scripts
           RANVIK_API_KEY: ${{ secrets.RANVIK_API_KEY }}
-          RANVIK_VIDEO_MODEL: "gemini-omni-flash-1-2"
-          RANVIK_LLM_MODEL: "gpt-4o-mini"
-          RANVIK_AI_SCENES: "2"
+          RANVIK_VIDEO_MODEL: "luma-ray-32"
+          LUMA_RESOLUTION: "360p"
+          LUMA_DURATION: "5s"
+          RANVIK_AI_SCENES: "1"
         run: python3 scripts/render_video.py work/payload.json work/output.mp4
 
       - name: Send rendered video to Telegram
