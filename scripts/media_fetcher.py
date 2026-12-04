@@ -1,4 +1,3 @@
-import json
 import os
 import re
 import subprocess
@@ -10,59 +9,12 @@ import requests
 RANVIK_BASE_URL = "https://api.ranvik.ru/v1"
 
 
-def clean_prompt(text: str) -> str:
+def _clean_prompt(text: str) -> str:
     s = str(text or "")
     s = re.sub(r"[{}\[\]`]", " ", s)
     s = re.sub(r"\b(scene_number|visual_prompt|voiceover|caption|title)\s*:\s*", " ", s, flags=re.I)
     s = re.sub(r"\s+", " ", s).strip()
     return s
-
-
-def expand_raw_topic_via_ranvik(raw_text: str) -> dict | None:
-    """Если пришел сырой текст без готовых сцен, превращает его в удерживающий сценарий из 6 сцен."""
-    api_key = os.getenv("RANVIK_API_KEY", "").strip()
-    if not api_key or not raw_text.strip():
-        return None
-
-    llm_model = os.getenv("RANVIK_LLM_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
-    system_prompt = (
-        "Ты сценарист вирусных вертикальных видео (Shorts/Reels) на 45-55 секунд. "
-        "Верни СТРОГО валидный JSON без markdown с полями: "
-        '{"title": "...", "scenes": [{"scene_number": 1, "duration_sec": 8, '
-        '"caption": "КОРОТКИЙ ТИТР ДО 38 СИМВОЛОВ", '
-        '"voiceover": "Живая русская речь диктора без скобок и тегов.", '
-        '"visual_prompt": "Cinematic vertical 9:16 shot in English, high detail, no text"}]}. '
-        "Сделай ровно 6 сцен. Сцена 1 — мощный цепляющий хук без приветствий."
-    )
-    try:
-        resp = requests.post(
-            f"{RANVIK_BASE_URL}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": llm_model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": raw_text[:2500]},
-                ],
-                "temperature": 0.7,
-            },
-            timeout=35,
-        )
-        if resp.status_code >= 400:
-            print(f"[media_fetcher] Ranvik LLM HTTP {resp.status_code}: {resp.text[:200]}")
-            return None
-        content = (((resp.json().get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
-        content = re.sub(r"^```(?:json)?|```$", "", content.strip(), flags=re.M).strip()
-        parsed = json.loads(content)
-        if isinstance(parsed, dict) and isinstance(parsed.get("scenes"), list) and parsed["scenes"]:
-            print(f"[media_fetcher] Expanded script via Ranvik LLM: {len(parsed['scenes'])} scenes")
-            return parsed
-    except Exception as exc:
-        print(f"[media_fetcher] Ranvik LLM expand skipped: {exc}")
-    return None
 
 
 def _download_binary(url: str, dest: Path, min_bytes: int = 2000) -> bool:
@@ -80,10 +32,12 @@ def _extract_video_url(data: dict) -> str:
     if not isinstance(data, dict):
         return ""
     items = data.get("data")
-    if isinstance(items, list) and items and isinstance(items[0], dict):
-        for k in ("url", "video_url", "output_url"):
-            if isinstance(items[0].get(k), str) and items[0][k].startswith("http"):
-                return items[0][k]
+    if isinstance(items, list) and items:
+        first = items[0]
+        if isinstance(first, dict):
+            for k in ("url", "video_url", "output_url"):
+                if isinstance(first.get(k), str) and first[k].startswith("http"):
+                    return first[k]
     for k in ("url", "video_url", "output_url"):
         if isinstance(data.get(k), str) and data[k].startswith("http"):
             return data[k]
@@ -94,56 +48,83 @@ def _extract_video_url(data: dict) -> str:
                 return output[k]
     elif isinstance(output, list) and output and isinstance(output[0], str) and output[0].startswith("http"):
         return output[0]
+    result = data.get("result")
+    if isinstance(result, dict):
+        for k in ("url", "video_url", "output_url"):
+            if isinstance(result.get(k), str) and result[k].startswith("http"):
+                return result[k]
     return ""
 
 
-def generate_ranvik_video(prompt: str, image_url: str, dest_mp4: Path, duration_sec: int = 5) -> bool:
+def generate_ranvik_video(prompt: str, image_url: str, dest_mp4: Path, duration_sec: int = 6) -> bool:
     api_key = os.getenv("RANVIK_API_KEY", "").strip()
     if not api_key:
+        print("[media_fetcher] RANVIK_API_KEY is empty, skipping Ranvik video generation")
         return False
 
     model = os.getenv("RANVIK_VIDEO_MODEL", "gemini-omni-flash-1-2").strip() or "gemini-omni-flash-1-2"
-    clean_p = clean_prompt(prompt) or "Cinematic vertical video, dramatic lighting, smooth camera motion"
-    full_prompt = f"{clean_p}. Vertical 9:16 composition, cinematic lighting, high detail, smooth motion, no text."
+    clean_p = _clean_prompt(prompt) or "Cinematic vertical video, dramatic lighting, smooth camera motion"
+    full_prompt = f"{clean_p}. Vertical 9:16 composition, cinematic lighting, high detail, smooth motion."
+
+    has_image = bool(image_url and image_url.startswith("http"))
+    max_dur = 10 if has_image else 15
+    dur = max(3, min(int(duration_sec), max_dur))
+
+    width = int(os.getenv("RANVIK_WIDTH", "720"))
+    height = int(os.getenv("RANVIK_HEIGHT", "1280"))
 
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
+
     payload = {
         "model": model,
-        "prompt": full_prompt[:600],
-        "aspect_ratio": "9:16",
-        "duration": max(4, min(int(duration_sec), 8)),
+        "positivePrompt": full_prompt[:600],
+        "width": width,
+        "height": height,
+        "duration": dur,
+        "numberResults": 1,
+        "outputType": "URL",
+        "outputFormat": "MP4",
+        "outputQuality": 95,
     }
-    if image_url and image_url.startswith("http"):
-        payload["image"] = image_url
-        payload["image_url"] = image_url
+    if has_image:
+        payload["inputs"] = {
+            "frameImages": [
+                {"image": image_url, "frame": "first"}
+            ]
+        }
 
     try:
-        print(f"[media_fetcher] Ranvik video submit: model={model}, image_to_video={bool(image_url)}")
+        print(f"[media_fetcher] Ranvik video submit: model={model}, size={width}x{height}, dur={dur}s, image_to_video={has_image}")
         resp = requests.post(
             f"{RANVIK_BASE_URL}/videos/generations",
             headers=headers,
             json=payload,
-            timeout=30,
+            timeout=35,
         )
         if resp.status_code >= 400:
-            print(f"[media_fetcher] Ranvik video HTTP {resp.status_code}: {resp.text[:300]}")
+            print(f"[media_fetcher] Ranvik video HTTP {resp.status_code}: {resp.text[:400]}")
             return False
 
         body = resp.json()
         direct_url = _extract_video_url(body)
         if direct_url:
+            print("[media_fetcher] Ranvik returned direct video URL")
             return _download_binary(direct_url, dest_mp4, min_bytes=20000)
 
-        data_obj = body.get("data") if isinstance(body.get("data"), dict) else {}
-        task_id = body.get("id") or body.get("task_id") or data_obj.get("id")
+        task_id = (
+            body.get("id")
+            or body.get("task_id")
+            or ((body.get("data") or {}).get("id") if isinstance(body.get("data"), dict) else None)
+        )
         if not task_id:
-            print(f"[media_fetcher] Ranvik no task_id: {str(body)[:300]}")
+            print(f"[media_fetcher] Ranvik no task_id in response: {str(body)[:400]}")
             return False
 
-        deadline = time.time() + 210
+        print(f"[media_fetcher] Ranvik task submitted: id={task_id}")
+        deadline = time.time() + 240
         while time.time() < deadline:
             time.sleep(6)
             poll = requests.get(
@@ -152,24 +133,28 @@ def generate_ranvik_video(prompt: str, image_url: str, dest_mp4: Path, duration_
                 timeout=25,
             )
             if poll.status_code >= 400:
-                print(f"[media_fetcher] Ranvik poll HTTP {poll.status_code}: {poll.text[:200]}")
+                print(f"[media_fetcher] Ranvik poll HTTP {poll.status_code}: {poll.text[:250]}")
                 return False
 
             pdata = poll.json()
             status = str(pdata.get("status") or pdata.get("state") or "").lower()
             v_url = _extract_video_url(pdata)
             if v_url:
-                print(f"[media_fetcher] Ranvik task {task_id} completed")
+                print(f"[media_fetcher] Ranvik task {task_id} succeeded")
                 return _download_binary(v_url, dest_mp4, min_bytes=20000)
             if status in ("failed", "error", "cancelled", "canceled"):
-                print(f"[media_fetcher] Ranvik task {task_id} failed: {str(pdata)[:300]}")
+                print(f"[media_fetcher] Ranvik task {task_id} failed: {str(pdata)[:400]}")
                 return False
 
-        print(f"[media_fetcher] Ranvik task {task_id} timeout")
+        print(f"[media_fetcher] Ranvik task {task_id} timed out")
         return False
     except Exception as exc:
         print(f"[media_fetcher] Ranvik exception: {exc}")
         return False
+
+
+def expand_raw_topic_via_ranvik(topic: str) -> dict:
+    return {}
 
 
 def make_fallback_image(dest_jpg: Path, idx: int) -> Path:
@@ -221,7 +206,7 @@ def prepare_scene_assets(scenes: list[dict], media_urls: list[str], work_dir: Pa
 
         if idx in ai_indices:
             ai_mp4 = assets_dir / f"ai_scene_{idx}.mp4"
-            if generate_ranvik_video(prompt, src_url, ai_mp4, duration_sec=5):
+            if generate_ranvik_video(prompt, src_url, ai_mp4, duration_sec=6):
                 results.append({"type": "video", "path": str(ai_mp4), "source": "ranvik_ai"})
                 continue
 
