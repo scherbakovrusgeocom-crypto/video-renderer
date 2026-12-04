@@ -1,329 +1,235 @@
+import json
 import os
 import re
-import urllib.parse
+import subprocess
+import time
 import urllib.request
+from pathlib import Path
 import requests
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+RANVIK_BASE_URL = "https://api.ranvik.ru/v1"
 
 
-def _load_font(size=52):
-    candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    ]
-    for path in candidates:
-        if os.path.exists(path):
-            try:
-                return ImageFont.truetype(path, size=size)
-            except Exception:
-                pass
-    return ImageFont.load_default()
+def clean_prompt(text: str) -> str:
+    s = str(text or "")
+    s = re.sub(r"[{}\[\]`]", " ", s)
+    s = re.sub(r"\b(scene_number|visual_prompt|voiceover|caption|title)\s*:\s*", " ", s, flags=re.I)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
 
 
-def _build_en_prompt(scene, title, source_input):
-    parts = []
-    if isinstance(scene, dict):
-        for k in ("visual_prompt", "caption", "voiceover"):
-            v = scene.get(k)
-            if isinstance(v, str) and v.strip():
-                parts.append(v.strip())
-    for v in (title, source_input):
-        if isinstance(v, str) and v.strip():
-            parts.append(v.strip())
-
-    combined = " ".join(parts).lower()
-    tags = []
-    kw_map = [
-        ("рыбал", "fishing at sunrise on calm lake, fishing rod, atmospheric outdoor"),
-        ("лещ", "river fishing early morning mist, angling scene, natural light"),
-        ("удоч", "fishing rod by water at dawn, peaceful nature"),
-        ("рассвет", "golden sunrise over misty water, cinematic outdoor"),
-        ("туман", "morning mist over lake and reeds, moody atmosphere"),
-        ("лодк", "small boat on tranquil water at dawn, outdoor adventure"),
-        ("лес", "sunbeams through morning forest trees, nature"),
-        ("река", "flowing river in nature landscape, crisp daylight"),
-        ("мотор", "mechanical engine detail in garage workshop, dramatic lighting"),
-        ("авто", "car driving on open road at dusk, cinematic"),
-    ]
-    for ru_w, en_t in kw_map:
-        if ru_w in combined:
-            tags.append(en_t)
-
-    if not tags:
-        clean = " ".join(re.findall(r"[A-Za-z0-9]+", " ".join(parts))[:8]).strip()
-        if clean:
-            tags.append(clean)
-        else:
-            tags.append("dramatic nature landscape at sunrise, cinematic vertical framing")
-
-    return f"{tags[0]}, vertical 9:16 composition, high detail, clean framing"
-
-
-def _build_search_queries(scene, title, source_input):
-    combined = " ".join([
-        str((scene or {}).get("visual_prompt") or "") if isinstance(scene, dict) else "",
-        str((scene or {}).get("caption") or "") if isinstance(scene, dict) else "",
-        str(title or ""),
-        str(source_input or ""),
-    ]).lower()
-
-    queries = []
-    for ru_w, q in [
-        ("рыбал", "fishing sunrise lake"),
-        ("лещ", "fishing rod water"),
-        ("рассвет", "sunrise nature"),
-        ("туман", "misty lake"),
-        ("лес", "forest morning"),
-        ("река", "river nature"),
-    ]:
-        if ru_w in combined and q not in queries:
-            queries.append(q)
-
-    words = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", combined)
-    if words:
-        short_q = " ".join(words[:4])
-        if short_q not in queries:
-            queries.append(short_q)
-
-    for fallback_q in ["nature sunrise", "outdoor landscape"]:
-        if fallback_q not in queries:
-            queries.append(fallback_q)
-    return queries[:5]
-
-
-def _verify_image(path):
-    if not os.path.exists(path) or os.path.getsize(path) < 2048:
-        return False
-    try:
-        with Image.open(path) as im:
-            im.verify()
-        return True
-    except Exception:
-        return False
-
-
-def _download_file(url, out_path, is_video=False):
-    headers = {"User-Agent": "Mozilla/5.0"}
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=30) as resp, open(out_path, "wb") as f:
-        f.write(resp.read())
-    if not os.path.exists(out_path) or os.path.getsize(out_path) < 2048:
-        return False
-    if is_video:
-        return True
-    return _verify_image(out_path)
-
-
-def _generate_cloudflare_image(prompt, out_path):
-    acc_id = os.environ.get("CF_ACCOUNT_ID", "").strip()
-    api_token = os.environ.get("CF_API_TOKEN", "").strip()
-    if not acc_id or not api_token:
-        return False
-
-    url = f"https://api.cloudflare.com/client/v4/accounts/{acc_id}/ai/run/@cf/black-forest-labs/flux-1-schnell"
-    headers = {
-        "Authorization": f"Bearer {api_token}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "prompt": prompt,
-        "width": 768,
-        "height": 1344,
-        "steps": 4,
-    }
-    try:
-        r = requests.post(url, headers=headers, json=payload, timeout=45)
-        if r.status_code != 200:
-            print(f"Cloudflare AI HTTP {r.status_code}: {r.text[:200]}")
-            return False
-        ctype = (r.headers.get("Content-Type") or "").lower()
-        if "image" in ctype or r.content[:2] == b"\xff\xd8" or r.content[:8] == b"\x89PNG\r\n\x1a\n":
-            with open(out_path, "wb") as f:
-                f.write(r.content)
-            return _verify_image(out_path)
-        data = r.json()
-        b64 = ((data.get("result") or {}).get("image")) if isinstance(data, dict) else None
-        if b64:
-            import base64
-            with open(out_path, "wb") as f:
-                f.write(base64.b64decode(b64))
-            return _verify_image(out_path)
-    except Exception as e:
-        print(f"Cloudflare AI error: {e}")
-    return False
-
-
-def _generate_pollinations_image(prompt, out_path):
-    encoded = urllib.parse.quote(prompt[:400])
-    url = f"https://image.pollinations.ai/prompt/{encoded}?width=768&height=1344&nologo=true"
-    try:
-        if _download_file(url, out_path, is_video=False):
-            return True
-    except Exception as e:
-        print(f"Pollinations error: {e}")
-    return False
-
-
-def _fetch_pixabay_media(queries, out_dir, scene_idx):
-    api_key = os.environ.get("PIXABAY_API_KEY", "").strip()
-    if not api_key:
+def expand_raw_topic_via_ranvik(raw_text: str) -> dict | None:
+    """Если пришел сырой текст без готовых сцен, превращает его в удерживающий сценарий из 6 сцен."""
+    api_key = os.getenv("RANVIK_API_KEY", "").strip()
+    if not api_key or not raw_text.strip():
         return None
 
-    for q in queries:
-        try:
-            r = requests.get(
-                "https://pixabay.com/api/",
-                params={
-                    "key": api_key,
-                    "q": q,
-                    "image_type": "photo",
-                    "per_page": 5,
-                    "safesearch": "true",
-                },
-                timeout=20,
-            )
-            if r.status_code == 200:
-                hits = r.json().get("hits") or []
-                for h in hits:
-                    u = h.get("largeImageURL") or h.get("webformatURL")
-                    if u:
-                        p = os.path.join(out_dir, f"scene_{scene_idx}_pixabay.jpg")
-                        if _download_file(u, p, is_video=False):
-                            print(f"Scene {scene_idx}: Pixabay photo OK for {q!r}")
-                            return {"type": "image", "path": p}
-        except Exception as e:
-            print(f"Scene {scene_idx}: Pixabay error for {q!r}: {e}")
+    llm_model = os.getenv("RANVIK_LLM_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+    system_prompt = (
+        "Ты сценарист вирусных вертикальных видео (Shorts/Reels) на 45-55 секунд. "
+        "Верни СТРОГО валидный JSON без markdown с полями: "
+        '{"title": "...", "scenes": [{"scene_number": 1, "duration_sec": 8, '
+        '"caption": "КОРОТКИЙ ТИТР ДО 38 СИМВОЛОВ", '
+        '"voiceover": "Живая русская речь диктора без скобок и тегов.", '
+        '"visual_prompt": "Cinematic vertical 9:16 shot in English, high detail, no text"}]}. '
+        "Сделай ровно 6 сцен. Сцена 1 — мощный цепляющий хук без приветствий."
+    )
+    try:
+        resp = requests.post(
+            f"{RANVIK_BASE_URL}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": llm_model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": raw_text[:2500]},
+                ],
+                "temperature": 0.7,
+            },
+            timeout=35,
+        )
+        if resp.status_code >= 400:
+            print(f"[media_fetcher] Ranvik LLM HTTP {resp.status_code}: {resp.text[:200]}")
+            return None
+        content = (((resp.json().get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
+        content = re.sub(r"^```(?:json)?|```$", "", content.strip(), flags=re.M).strip()
+        parsed = json.loads(content)
+        if isinstance(parsed, dict) and isinstance(parsed.get("scenes"), list) and parsed["scenes"]:
+            print(f"[media_fetcher] Expanded script via Ranvik LLM: {len(parsed['scenes'])} scenes")
+            return parsed
+    except Exception as exc:
+        print(f"[media_fetcher] Ranvik LLM expand skipped: {exc}")
     return None
 
 
-def _make_rich_scene_card(scene_idx, scene, title, out_path):
+def _download_binary(url: str, dest: Path, min_bytes: int = 2000) -> bool:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=45) as resp, open(dest, "wb") as f:
+            f.write(resp.read())
+        return dest.exists() and dest.stat().st_size >= min_bytes
+    except Exception as exc:
+        print(f"[media_fetcher] Download failed ({url}): {exc}")
+        return False
+
+
+def _extract_video_url(data: dict) -> str:
+    if not isinstance(data, dict):
+        return ""
+    items = data.get("data")
+    if isinstance(items, list) and items and isinstance(items[0], dict):
+        for k in ("url", "video_url", "output_url"):
+            if isinstance(items[0].get(k), str) and items[0][k].startswith("http"):
+                return items[0][k]
+    for k in ("url", "video_url", "output_url"):
+        if isinstance(data.get(k), str) and data[k].startswith("http"):
+            return data[k]
+    output = data.get("output")
+    if isinstance(output, dict):
+        for k in ("url", "video_url"):
+            if isinstance(output.get(k), str) and output[k].startswith("http"):
+                return output[k]
+    elif isinstance(output, list) and output and isinstance(output[0], str) and output[0].startswith("http"):
+        return output[0]
+    return ""
+
+
+def generate_ranvik_video(prompt: str, image_url: str, dest_mp4: Path, duration_sec: int = 5) -> bool:
+    api_key = os.getenv("RANVIK_API_KEY", "").strip()
+    if not api_key:
+        return False
+
+    model = os.getenv("RANVIK_VIDEO_MODEL", "gemini-omni-flash-1-2").strip() or "gemini-omni-flash-1-2"
+    clean_p = clean_prompt(prompt) or "Cinematic vertical video, dramatic lighting, smooth camera motion"
+    full_prompt = f"{clean_p}. Vertical 9:16 composition, cinematic lighting, high detail, smooth motion, no text."
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": model,
+        "prompt": full_prompt[:600],
+        "aspect_ratio": "9:16",
+        "duration": max(4, min(int(duration_sec), 8)),
+    }
+    if image_url and image_url.startswith("http"):
+        payload["image"] = image_url
+        payload["image_url"] = image_url
+
+    try:
+        print(f"[media_fetcher] Ranvik video submit: model={model}, image_to_video={bool(image_url)}")
+        resp = requests.post(
+            f"{RANVIK_BASE_URL}/videos/generations",
+            headers=headers,
+            json=payload,
+            timeout=30,
+        )
+        if resp.status_code >= 400:
+            print(f"[media_fetcher] Ranvik video HTTP {resp.status_code}: {resp.text[:300]}")
+            return False
+
+        body = resp.json()
+        direct_url = _extract_video_url(body)
+        if direct_url:
+            return _download_binary(direct_url, dest_mp4, min_bytes=20000)
+
+        data_obj = body.get("data") if isinstance(body.get("data"), dict) else {}
+        task_id = body.get("id") or body.get("task_id") or data_obj.get("id")
+        if not task_id:
+            print(f"[media_fetcher] Ranvik no task_id: {str(body)[:300]}")
+            return False
+
+        deadline = time.time() + 210
+        while time.time() < deadline:
+            time.sleep(6)
+            poll = requests.get(
+                f"{RANVIK_BASE_URL}/tasks/{task_id}",
+                headers=headers,
+                timeout=25,
+            )
+            if poll.status_code >= 400:
+                print(f"[media_fetcher] Ranvik poll HTTP {poll.status_code}: {poll.text[:200]}")
+                return False
+
+            pdata = poll.json()
+            status = str(pdata.get("status") or pdata.get("state") or "").lower()
+            v_url = _extract_video_url(pdata)
+            if v_url:
+                print(f"[media_fetcher] Ranvik task {task_id} completed")
+                return _download_binary(v_url, dest_mp4, min_bytes=20000)
+            if status in ("failed", "error", "cancelled", "canceled"):
+                print(f"[media_fetcher] Ranvik task {task_id} failed: {str(pdata)[:300]}")
+                return False
+
+        print(f"[media_fetcher] Ranvik task {task_id} timeout")
+        return False
+    except Exception as exc:
+        print(f"[media_fetcher] Ranvik exception: {exc}")
+        return False
+
+
+def make_fallback_image(dest_jpg: Path, idx: int) -> Path:
     palettes = [
-        ((10, 22, 36), (26, 54, 84), (217, 119, 6), (251, 191, 36)),
-        ((13, 31, 38), (27, 56, 66), (13, 148, 136), (94, 234, 212)),
-        ((24, 24, 27), (55, 65, 81), (180, 83, 9), (253, 224, 71)),
-        ((17, 24, 39), (30, 58, 138), (2, 132, 199), (125, 211, 252)),
+        ("#0f2027", "#203a43"),
+        ("#141e30", "#243b55"),
+        ("#1f1c2c", "#3a3552"),
+        ("#182848", "#2b4162"),
     ]
-    c_top, c_mid, c_accent, c_glow = palettes[scene_idx % len(palettes)]
-    w, h = 1080, 1920
-    img = Image.new("RGB", (w, h), c_top)
-    draw = ImageDraw.Draw(img)
-
-    for y in range(h):
-        t = y / float(h - 1)
-        if t < 0.55:
-            k = t / 0.55
-            r = int(c_top[0] + (c_mid[0] - c_top[0]) * k)
-            g = int(c_top[1] + (c_mid[1] - c_top[1]) * k)
-            b = int(c_top[2] + (c_mid[2] - c_top[2]) * k)
-        else:
-            k = (t - 0.55) / 0.45
-            r = int(c_mid[0] + (c_accent[0] - c_mid[0]) * k * 0.5)
-            g = int(c_mid[1] + (c_accent[1] - c_mid[1]) * k * 0.5)
-            b = int(c_mid[2] + (c_accent[2] - c_mid[2]) * k * 0.5)
-        draw.line([(0, y), (w, y)], fill=(r, g, b))
-
-    glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    gdraw = ImageDraw.Draw(glow)
-    cy = int(h * (0.33 + 0.08 * (scene_idx % 3)))
-    gdraw.ellipse([120, cy - 280, w - 120, cy + 280], fill=(c_glow[0], c_glow[1], c_glow[2], 65))
-    glow = glow.filter(ImageFilter.GaussianBlur(radius=95))
-    img = Image.alpha_composite(img.convert("RGBA"), glow).convert("RGB")
-    draw = ImageDraw.Draw(img)
-
-    draw.rounded_rectangle([64, 150, w - 64, h - 150], radius=36, outline=c_glow, width=3)
-
-    badge_font = _load_font(34)
-    sc_num = scene.get("scene_number") if isinstance(scene, dict) else (scene_idx + 1)
-    badge = f"СЦЕНА {sc_num}"
-    bb = draw.textbbox((0, 0), badge, font=badge_font)
-    bw = bb[2] - bb[0] + 44
-    bh = bb[3] - bb[1] + 22
-    bx = (w - bw) // 2
-    by = 195
-    draw.rounded_rectangle([bx, by, bx + bw, by + bh], radius=18, fill=c_accent)
-    draw.text((bx + 22, by + 9), badge, fill=(255, 255, 255), font=badge_font)
-
-    title_font = _load_font(52)
-    t_str = (title or "СКЛАД МУЖИКА").strip().upper()[:36]
-    tb = draw.textbbox((0, 0), t_str, font=title_font)
-    tw = tb[2] - tb[0]
-    draw.text(((w - tw) // 2, 280), t_str, fill=(255, 255, 255), font=title_font)
-
-    vp_raw = ""
-    if isinstance(scene, dict):
-        vp_raw = str(scene.get("visual_prompt") or scene.get("caption") or "").strip()
-    if vp_raw:
-        vp_font = _load_font(38)
-        words = vp_raw.split()
-        lines = []
-        cur = ""
-        for word in words:
-            cand = (cur + " " + word).strip()
-            if len(cand) <= 28:
-                cur = cand
-            else:
-                if cur:
-                    lines.append(cur)
-                cur = word
-                if len(lines) >= 4:
-                    break
-        if len(lines) < 4 and cur:
-            lines.append(cur)
-
-        y_cur = int(h * 0.44)
-        for line in lines:
-            lb = draw.textbbox((0, 0), line, font=vp_font)
-            lw = lb[2] - lb[0]
-            draw.text(((w - lw) // 2, y_cur), line, fill=(235, 240, 248), font=vp_font)
-            y_cur += 54
-
-    img.save(out_path, "JPEG", quality=92)
-    return {"type": "image", "path": out_path}
+    c1, c2 = palettes[idx % len(palettes)]
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", f"color=c={c1}:s=1080x1920:d=1",
+            "-f", "lavfi", "-i", f"color=c={c2}:s=1080x960:d=1",
+            "-filter_complex", "[0:v][1:v]overlay=0:0,format=yuvj420p",
+            "-frames:v", "1",
+            str(dest_jpg),
+        ],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    return dest_jpg
 
 
-def prepare_scene_media(payload, scenes, out_dir):
-    os.makedirs(out_dir, exist_ok=True)
-    scenario = payload.get("scenario") if isinstance(payload.get("scenario"), dict) else {}
-    title = scenario.get("title") or payload.get("source_input") or "Склад Мужика"
-    source_input = payload.get("source_input") or ""
+def prepare_scene_assets(scenes: list[dict], media_urls: list[str], work_dir: Path) -> list[dict]:
+    assets_dir = work_dir / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
 
-    user_assets = []
-    raw_urls = payload.get("media_urls") if isinstance(payload.get("media_urls"), list) else []
-    for idx, u in enumerate(raw_urls):
-        if isinstance(u, str) and u.startswith("http"):
-            is_vid = any(ext in u.lower() for ext in (".mp4", ".mov", ".webm"))
-            ext = ".mp4" if is_vid else ".jpg"
-            p = os.path.join(out_dir, f"user_media_{idx}{ext}")
-            if _download_file(u, p, is_video=is_vid):
-                user_assets.append({"type": "video" if is_vid else "image", "path": p})
+    valid_urls = [u.strip() for u in (media_urls or []) if isinstance(u, str) and u.strip().startswith("http")]
+    try:
+        ai_scenes_limit = max(0, int(os.getenv("RANVIK_AI_SCENES", "2")))
+    except Exception:
+        ai_scenes_limit = 2
+
+    ai_indices = set()
+    if ai_scenes_limit > 0 and scenes:
+        ai_indices.add(0)
+    if ai_scenes_limit > 1 and len(scenes) >= 3:
+        ai_indices.add(len(scenes) - 2)
+    elif ai_scenes_limit > 1 and len(scenes) == 2:
+        ai_indices.add(1)
 
     results = []
     for idx, sc in enumerate(scenes):
-        if idx < len(user_assets):
-            results.append(user_assets[idx])
-            continue
+        src_url = valid_urls[idx % len(valid_urls)] if valid_urls else ""
+        prompt = sc.get("visual_prompt") or sc.get("caption") or sc.get("voiceover") or ""
 
-        prompt = _build_en_prompt(sc, title, source_input)
-        queries = _build_search_queries(sc, title, source_input)
+        if idx in ai_indices:
+            ai_mp4 = assets_dir / f"ai_scene_{idx}.mp4"
+            if generate_ranvik_video(prompt, src_url, ai_mp4, duration_sec=5):
+                results.append({"type": "video", "path": str(ai_mp4), "source": "ranvik_ai"})
+                continue
 
-        cf_path = os.path.join(out_dir, f"scene_{idx}_cf.jpg")
-        if _generate_cloudflare_image(prompt, cf_path):
-            print(f"Scene {scene_idx}: Cloudflare AI image OK" if False else f"Scene {idx}: Cloudflare AI image OK")
-            results.append({"type": "image", "path": cf_path})
-            continue
-
-        poll_path = os.path.join(out_dir, f"scene_{idx}_poll.jpg")
-        if _generate_pollinations_image(prompt, poll_path):
-            print(f"Scene {idx}: Pollinations image OK")
-            results.append({"type": "image", "path": poll_path})
-            continue
-
-        pix_item = _fetch_pixabay_media(queries, out_dir, idx)
-        if pix_item:
-            results.append(pix_item)
-            continue
-
-        card_path = os.path.join(out_dir, f"scene_{idx}_card.jpg")
-        results.append(_make_rich_scene_card(idx, sc, title, card_path))
+        img_path = assets_dir / f"img_scene_{idx}.jpg"
+        if src_url and _download_binary(src_url, img_path, min_bytes=1000):
+            results.append({"type": "image", "path": str(img_path), "source": "media_url"})
+        else:
+            make_fallback_image(img_path, idx)
+            results.append({"type": "image", "path": str(img_path), "source": "fallback"})
 
     return results
