@@ -12,7 +12,12 @@ RANVIK_BASE_URL = "https://api.ranvik.ru/v1"
 def _clean_prompt(text: str) -> str:
     s = str(text or "")
     s = re.sub(r"[{}\[\]`]", " ", s)
-    s = re.sub(r"\b(scene_number|visual_prompt|voiceover|caption|title)\s*:\s*", " ", s, flags=re.I)
+    s = re.sub(
+        r"\b(scene_number|visual_prompt|voiceover|caption|title)\s*:\s*",
+        " ",
+        s,
+        flags=re.I,
+    )
     s = re.sub(r"\s+", " ", s).strip()
     return s
 
@@ -189,7 +194,7 @@ def _generate_gemini_omni(prompt: str, image_url: str, dest_mp4: Path, headers: 
     return _poll_ranvik_task(str(task_id), headers, dest_mp4)
 
 
-def generate_ranvik_video(prompt: str, image_url: str, dest_mp4: Path, duration_sec: int = 6) -> bool:
+def generate_ranvik_video(prompt: str, image_url: str, dest_mp4: Path, duration_sec: int = 5) -> bool:
     api_key = os.getenv("RANVIK_API_KEY", "").strip()
     if not api_key:
         print("[media_fetcher] RANVIK_API_KEY is empty, skipping Ranvik video generation")
@@ -205,7 +210,7 @@ def generate_ranvik_video(prompt: str, image_url: str, dest_mp4: Path, duration_
 
     preferred = os.getenv("RANVIK_VIDEO_MODEL", "luma-ray-32").strip().lower()
     try:
-        if preferred == "luma-ray-32" or preferred == "luma":
+        if preferred in ("luma-ray-32", "luma"):
             if _generate_luma_ray_32(full_prompt, image_url, dest_mp4, headers):
                 return True
             return _generate_gemini_omni(full_prompt, image_url, dest_mp4, headers, duration_sec=duration_sec)
@@ -223,27 +228,62 @@ def expand_raw_topic_via_ranvik(topic: str) -> dict:
 
 
 def make_fallback_image(dest_jpg: Path, idx: int) -> Path:
-    palettes = [
-        ("#0f2027", "#203a43"),
-        ("#141e30", "#243b55"),
-        ("#1f1c2c", "#3a3552"),
-        ("#182848", "#2b4162"),
+    themes = [
+        ((12, 31, 41), (36, 72, 86), (235, 180, 75)),
+        ((18, 28, 46), (48, 76, 108), (110, 205, 185)),
+        ((32, 24, 44), (74, 56, 94), (240, 155, 95)),
+        ((20, 38, 36), (44, 86, 78), (225, 195, 110)),
     ]
-    c1, c2 = palettes[idx % len(palettes)]
-    subprocess.run(
-        [
-            "ffmpeg", "-y",
-            "-f", "lavfi", "-i", f"color=c={c1}:s=1080x1920:d=1",
-            "-f", "lavfi", "-i", f"color=c={c2}:s=1080x960:d=1",
-            "-filter_complex", "[0:v][1:v]overlay=0:0,format=yuvj420p",
-            "-frames:v", "1",
-            str(dest_jpg),
-        ],
-        check=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    return dest_jpg
+    top_c, bot_c, accent_c = themes[idx % len(themes)]
+    w, h = 1080, 1920
+
+    try:
+        from PIL import Image, ImageDraw, ImageFilter
+
+        img = Image.new("RGB", (w, h), top_c)
+        px = img.load()
+        for y in range(h):
+            t = y / float(max(1, h - 1))
+            r = int(top_c[0] + (bot_c[0] - top_c[0]) * t)
+            g = int(top_c[1] + (bot_c[1] - top_c[1]) * t)
+            b = int(top_c[2] + (bot_c[2] - top_c[2]) * t)
+            for x in range(w):
+                px[x, y] = (r, g, b)
+
+        glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        gdraw = ImageDraw.Draw(glow)
+        cx = w // 2 + ((idx * 170) % 340 - 170)
+        cy = int(h * 0.36) + ((idx * 120) % 240 - 120)
+        gdraw.ellipse(
+            (cx - 380, cy - 380, cx + 380, cy + 380),
+            fill=(accent_c[0], accent_c[1], accent_c[2], 55),
+        )
+        glow = glow.filter(ImageFilter.GaussianBlur(radius=110))
+        img = Image.alpha_composite(img.convert("RGBA"), glow).convert("RGB")
+
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((64, 64, w - 64, h - 64), outline=(accent_c[0], accent_c[1], accent_c[2]), width=3)
+        for step in range(80, h - 80, 140):
+            draw.line((80, step, w - 80, step), fill=(255, 255, 255), width=1)
+        img.save(str(dest_jpg), quality=92)
+        return dest_jpg
+    except Exception:
+        c1 = f"#{top_c[0]:02x}{top_c[1]:02x}{top_c[2]:02x}"
+        c2 = f"#{bot_c[0]:02x}{bot_c[1]:02x}{bot_c[2]:02x}"
+        subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-f", "lavfi", "-i", f"color=c={c1}:s=1080x1920:d=1",
+                "-f", "lavfi", "-i", f"color=c={c2}:s=1080x960:d=1",
+                "-filter_complex", "[0:v][1:v]overlay=0:0,format=yuvj420p",
+                "-frames:v", "1",
+                str(dest_jpg),
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        return dest_jpg
 
 
 def prepare_scene_assets(scenes: list[dict], media_urls: list[str], work_dir: Path) -> list[dict]:
@@ -280,6 +320,6 @@ def prepare_scene_assets(scenes: list[dict], media_urls: list[str], work_dir: Pa
             results.append({"type": "image", "path": str(img_path), "source": "media_url"})
         else:
             make_fallback_image(img_path, idx)
-            results.append({"type": "image", "path": str(img_path), "source": "fallback"})
+            results.append({"type": "image", "path": str(img_path), "source": "styled_bg"})
 
     return results
