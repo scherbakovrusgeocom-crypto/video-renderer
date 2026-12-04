@@ -56,98 +56,163 @@ def _extract_video_url(data: dict) -> str:
     return ""
 
 
-def generate_ranvik_video(prompt: str, image_url: str, dest_mp4: Path, duration_sec: int = 6) -> bool:
-    api_key = os.getenv("RANVIK_API_KEY", "").strip()
-    if not api_key:
-        print("[media_fetcher] RANVIK_API_KEY is empty, skipping Ranvik video generation")
+def _poll_ranvik_task(task_id: str, headers: dict, dest_mp4: Path) -> bool:
+    print(f"[media_fetcher] Ranvik task submitted: id={task_id}")
+    deadline = time.time() + 240
+    while time.time() < deadline:
+        time.sleep(6)
+        poll = requests.get(
+            f"{RANVIK_BASE_URL}/tasks/{task_id}",
+            headers=headers,
+            timeout=25,
+        )
+        if poll.status_code >= 400:
+            print(f"[media_fetcher] Ranvik poll HTTP {poll.status_code}: {poll.text[:250]}")
+            return False
+
+        pdata = poll.json()
+        status = str(pdata.get("status") or pdata.get("state") or "").lower()
+        v_url = _extract_video_url(pdata)
+        if v_url:
+            print(f"[media_fetcher] Ranvik task {task_id} succeeded")
+            return _download_binary(v_url, dest_mp4, min_bytes=20000)
+        if status in ("failed", "error", "cancelled", "canceled"):
+            print(f"[media_fetcher] Ranvik task {task_id} failed: {str(pdata)[:400]}")
+            return False
+
+    print(f"[media_fetcher] Ranvik task {task_id} timed out")
+    return False
+
+
+def _generate_luma_ray_32(prompt: str, image_url: str, dest_mp4: Path, headers: dict) -> bool:
+    res = os.getenv("LUMA_RESOLUTION", "360p").strip() or "360p"
+    dur = os.getenv("LUMA_DURATION", "5s").strip() or "5s"
+    if dur not in ("5s", "10s"):
+        dur = "5s"
+    if res not in ("360p", "540p", "720p", "1080p"):
+        res = "360p"
+
+    video_cfg = {
+        "resolution": res,
+        "duration": dur,
+        "hdr": False,
+        "loop": False,
+    }
+    if image_url and image_url.startswith("http"):
+        video_cfg["start_frame"] = {"url": image_url}
+
+    payload = {
+        "model": "luma-ray-32",
+        "prompt": prompt[:600],
+        "type": "video",
+        "aspect_ratio": "9:16",
+        "video": video_cfg,
+    }
+
+    print(f"[media_fetcher] Luma Ray 3.2 submit: res={res}, dur={dur}, has_start_frame={bool(image_url)}")
+    resp = requests.post(
+        f"{RANVIK_BASE_URL}/videos/generations",
+        headers=headers,
+        json=payload,
+        timeout=35,
+    )
+    if resp.status_code >= 400:
+        print(f"[media_fetcher] Luma HTTP {resp.status_code}: {resp.text[:400]}")
         return False
 
-    model = os.getenv("RANVIK_VIDEO_MODEL", "gemini-omni-flash-1-2").strip() or "gemini-omni-flash-1-2"
-    clean_p = _clean_prompt(prompt) or "Cinematic vertical video, dramatic lighting, smooth camera motion"
-    full_prompt = f"{clean_p}. Vertical 9:16 composition, cinematic lighting, high detail, smooth motion."
+    body = resp.json()
+    direct_url = _extract_video_url(body)
+    if direct_url:
+        return _download_binary(direct_url, dest_mp4, min_bytes=20000)
 
+    task_id = (
+        body.get("id")
+        or body.get("task_id")
+        or ((body.get("data") or {}).get("id") if isinstance(body.get("data"), dict) else None)
+    )
+    if not task_id:
+        print(f"[media_fetcher] Luma no task_id in response: {str(body)[:400]}")
+        return False
+
+    return _poll_ranvik_task(str(task_id), headers, dest_mp4)
+
+
+def _generate_gemini_omni(prompt: str, image_url: str, dest_mp4: Path, headers: dict, duration_sec: int = 6) -> bool:
+    model = os.getenv("RANVIK_VIDEO_MODEL", "gemini-omni-flash-1-2").strip() or "gemini-omni-flash-1-2"
     has_image = bool(image_url and image_url.startswith("http"))
     max_dur = 10 if has_image else 15
     dur = max(3, min(int(duration_sec), max_dur))
-
-    width = int(os.getenv("RANVIK_WIDTH", "720"))
-    height = int(os.getenv("RANVIK_HEIGHT", "1280"))
-
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
+    width = int(os.getenv("RANVIK_WIDTH", "360"))
+    height = int(os.getenv("RANVIK_HEIGHT", "640"))
 
     payload = {
         "model": model,
-        "positivePrompt": full_prompt[:600],
+        "positivePrompt": prompt[:600],
         "width": width,
         "height": height,
         "duration": dur,
         "numberResults": 1,
         "outputType": "URL",
         "outputFormat": "MP4",
-        "outputQuality": 95,
+        "outputQuality": 90,
     }
     if has_image:
         payload["inputs"] = {
-            "frameImages": [
-                {"image": image_url, "frame": "first"}
-            ]
+            "frameImages": [{"image": image_url, "frame": "first"}]
         }
 
-    try:
-        print(f"[media_fetcher] Ranvik video submit: model={model}, size={width}x{height}, dur={dur}s, image_to_video={has_image}")
-        resp = requests.post(
-            f"{RANVIK_BASE_URL}/videos/generations",
-            headers=headers,
-            json=payload,
-            timeout=35,
-        )
-        if resp.status_code >= 400:
-            print(f"[media_fetcher] Ranvik video HTTP {resp.status_code}: {resp.text[:400]}")
-            return False
-
-        body = resp.json()
-        direct_url = _extract_video_url(body)
-        if direct_url:
-            print("[media_fetcher] Ranvik returned direct video URL")
-            return _download_binary(direct_url, dest_mp4, min_bytes=20000)
-
-        task_id = (
-            body.get("id")
-            or body.get("task_id")
-            or ((body.get("data") or {}).get("id") if isinstance(body.get("data"), dict) else None)
-        )
-        if not task_id:
-            print(f"[media_fetcher] Ranvik no task_id in response: {str(body)[:400]}")
-            return False
-
-        print(f"[media_fetcher] Ranvik task submitted: id={task_id}")
-        deadline = time.time() + 240
-        while time.time() < deadline:
-            time.sleep(6)
-            poll = requests.get(
-                f"{RANVIK_BASE_URL}/tasks/{task_id}",
-                headers=headers,
-                timeout=25,
-            )
-            if poll.status_code >= 400:
-                print(f"[media_fetcher] Ranvik poll HTTP {poll.status_code}: {poll.text[:250]}")
-                return False
-
-            pdata = poll.json()
-            status = str(pdata.get("status") or pdata.get("state") or "").lower()
-            v_url = _extract_video_url(pdata)
-            if v_url:
-                print(f"[media_fetcher] Ranvik task {task_id} succeeded")
-                return _download_binary(v_url, dest_mp4, min_bytes=20000)
-            if status in ("failed", "error", "cancelled", "canceled"):
-                print(f"[media_fetcher] Ranvik task {task_id} failed: {str(pdata)[:400]}")
-                return False
-
-        print(f"[media_fetcher] Ranvik task {task_id} timed out")
+    print(f"[media_fetcher] Gemini Omni submit: model={model}, size={width}x{height}, dur={dur}s")
+    resp = requests.post(
+        f"{RANVIK_BASE_URL}/videos/generations",
+        headers=headers,
+        json=payload,
+        timeout=35,
+    )
+    if resp.status_code >= 400:
+        print(f"[media_fetcher] Gemini Omni HTTP {resp.status_code}: {resp.text[:400]}")
         return False
+
+    body = resp.json()
+    direct_url = _extract_video_url(body)
+    if direct_url:
+        return _download_binary(direct_url, dest_mp4, min_bytes=20000)
+
+    task_id = (
+        body.get("id")
+        or body.get("task_id")
+        or ((body.get("data") or {}).get("id") if isinstance(body.get("data"), dict) else None)
+    )
+    if not task_id:
+        print(f"[media_fetcher] Gemini Omni no task_id in response: {str(body)[:400]}")
+        return False
+
+    return _poll_ranvik_task(str(task_id), headers, dest_mp4)
+
+
+def generate_ranvik_video(prompt: str, image_url: str, dest_mp4: Path, duration_sec: int = 6) -> bool:
+    api_key = os.getenv("RANVIK_API_KEY", "").strip()
+    if not api_key:
+        print("[media_fetcher] RANVIK_API_KEY is empty, skipping Ranvik video generation")
+        return False
+
+    clean_p = _clean_prompt(prompt) or "Cinematic vertical video, dramatic lighting, smooth camera motion"
+    full_prompt = f"{clean_p}. Vertical 9:16 composition, cinematic lighting, high detail, smooth motion."
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    preferred = os.getenv("RANVIK_VIDEO_MODEL", "luma-ray-32").strip().lower()
+    try:
+        if preferred == "luma-ray-32" or preferred == "luma":
+            if _generate_luma_ray_32(full_prompt, image_url, dest_mp4, headers):
+                return True
+            return _generate_gemini_omni(full_prompt, image_url, dest_mp4, headers, duration_sec=duration_sec)
+        else:
+            if _generate_gemini_omni(full_prompt, image_url, dest_mp4, headers, duration_sec=duration_sec):
+                return True
+            return _generate_luma_ray_32(full_prompt, image_url, dest_mp4, headers)
     except Exception as exc:
         print(f"[media_fetcher] Ranvik exception: {exc}")
         return False
@@ -187,9 +252,9 @@ def prepare_scene_assets(scenes: list[dict], media_urls: list[str], work_dir: Pa
 
     valid_urls = [u.strip() for u in (media_urls or []) if isinstance(u, str) and u.strip().startswith("http")]
     try:
-        ai_scenes_limit = max(0, int(os.getenv("RANVIK_AI_SCENES", "2")))
+        ai_scenes_limit = max(0, int(os.getenv("RANVIK_AI_SCENES", "1")))
     except Exception:
-        ai_scenes_limit = 2
+        ai_scenes_limit = 1
 
     ai_indices = set()
     if ai_scenes_limit > 0 and scenes:
@@ -206,7 +271,7 @@ def prepare_scene_assets(scenes: list[dict], media_urls: list[str], work_dir: Pa
 
         if idx in ai_indices:
             ai_mp4 = assets_dir / f"ai_scene_{idx}.mp4"
-            if generate_ranvik_video(prompt, src_url, ai_mp4, duration_sec=6):
+            if generate_ranvik_video(prompt, src_url, ai_mp4, duration_sec=5):
                 results.append({"type": "video", "path": str(ai_mp4), "source": "ranvik_ai"})
                 continue
 
