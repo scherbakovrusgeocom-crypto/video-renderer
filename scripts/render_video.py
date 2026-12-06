@@ -232,7 +232,8 @@ def _render_scene_clip(
         audio_src = "unknown"
 
     dur = max(3.0, min(float(dur_val or target_dur), 16.0))
-    print(f"[render_video] Scene {idx + 1}: dur={dur:.2f}s, audio={audio_src}")
+    asset_src = str((asset or {}).get("source") or "unknown")
+    print(f"[render_video] Scene {idx + 1}: dur={dur:.2f}s, voice={audio_src}, asset={asset_src}")
 
     clip_mp4 = str(work_dir / f"scene_{idx}.mp4")
     asset_type = str((asset or {}).get("kind") or (asset or {}).get("type") or "image").lower()
@@ -379,6 +380,8 @@ def main() -> None:
     mode = str(scenario.get("mode") or payload.get("mode") or "cinema_story").strip()
     ambience_prompt = str(scenario.get("ambience_prompt") or "").strip() or None
     fallback_title = str(scenario.get("title") or payload.get("source_input") or "Склад Мужика").strip()
+
+    print(f"[render_video] Mode={mode}, scenes={len(scenes)}, media_urls={len(media_urls)}")
 
     if not scenes:
         scenes = [
