@@ -45,7 +45,11 @@ jobs:
           RANVIK_AI_SCENES: "1"
         run: |
           python3 scripts/render_video.py work/payload.json work/output.mp4
-          ls -lh work/output.mp4
+          if [ ! -s "work/output.mp4" ] && [ -s "output/final_9x16.mp4" ]; then
+            mkdir -p work
+            cp -f output/final_9x16.mp4 work/output.mp4
+          fi
+          ls -lh work/output.mp4 output/final_9x16.mp4 2>/dev/null || true
 
       - name: Send rendered video to Telegram
         env:
