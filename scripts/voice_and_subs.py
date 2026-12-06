@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import os
 import re
 import subprocess
@@ -170,6 +171,24 @@ async def _synth_edge(text: str, out_mp3: str, voice: str, rate: str):
     await comm.save(out_mp3)
 
 
+def _run_coro_sync(coro):
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    def _runner():
+        new_loop = asyncio.new_event_loop()
+        try:
+            asyncio.set_event_loop(new_loop)
+            return new_loop.run_until_complete(coro)
+        finally:
+            new_loop.close()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(_runner).result(timeout=60)
+
+
 def _synth_gtts(text: str, out_mp3: str, lang: str = "ru") -> bool:
     try:
         from gtts import gTTS
@@ -226,7 +245,7 @@ def make_scene_audio(
 
     for voice in candidates:
         try:
-            asyncio.run(_synth_edge(spoken, mp3_path, voice=voice, rate=rate))
+            _run_coro_sync(_synth_edge(spoken, mp3_path, voice=voice, rate=rate))
             if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 400:
                 speech_dur = probe_duration(mp3_path, fallback=min_dur_sec)
                 target_dur = max(float(min_dur_sec), round(speech_dur + 0.45, 2))
