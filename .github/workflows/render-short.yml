@@ -43,7 +43,9 @@ jobs:
           LUMA_RESOLUTION: "360p"
           LUMA_DURATION: "5s"
           RANVIK_AI_SCENES: "1"
-        run: python3 scripts/render_video.py work/payload.json work/output.mp4
+        run: |
+          python3 scripts/render_video.py work/payload.json work/output.mp4
+          ls -lh work/output.mp4
 
       - name: Send rendered video to Telegram
         env:
