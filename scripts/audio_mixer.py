@@ -4,7 +4,7 @@ import subprocess
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 RANVIK_BASE_URL = os.getenv("RANVIK_BASE_URL", "https://api.ranvik.ru/v1").rstrip("/")
 SFX_MODEL = os.getenv("RANVIK_SFX_MODEL", "elevenlabs-sound-effects-v3").strip()
@@ -22,7 +22,7 @@ def _get_api_key() -> str:
     ).strip()
 
 
-def _probe_duration(path: Path, fallback: float = 10.0) -> float:
+def _probe_duration(path: Path, fallback: float = 48.0) -> float:
     try:
         res = subprocess.run(
             [
@@ -53,7 +53,6 @@ def _save_audio_response_bytes(raw: bytes, out_path: Path) -> bool:
     if not raw or len(raw) < 256:
         return False
 
-    # Если ответ пришёл в JSON с URL/base64, попробуем распарсить
     if raw.lstrip()[:1] in (b"{", b"["):
         try:
             payload = json.loads(raw.decode("utf-8", errors="ignore"))
@@ -87,10 +86,6 @@ def generate_sfx_elevenlabs(
     loop: bool = True,
     prompt_influence: float = 0.3,
 ) -> bool:
-    """
-    Генерирует звуковой эффект или фоновую атмосферу через ElevenLabs Sound Effects V3
-    на Ranvik API. Учитывает ограничение duration_seconds: 0.5..30 сек.
-    """
     api_key = _get_api_key()
     clean_prompt = " ".join(str(prompt or "").split()).strip()
     if not api_key or not clean_prompt:
@@ -99,7 +94,6 @@ def generate_sfx_elevenlabs(
     clamped_dur = max(0.5, min(30.0, round(float(duration_sec), 2)))
     clamped_inf = max(0.0, min(1.0, float(prompt_influence)))
 
-    # 1. Пробуем OpenAI-совместимый клиент, если установлен
     try:
         from openai import OpenAI  # type: ignore
 
@@ -123,7 +117,6 @@ def generate_sfx_elevenlabs(
     except Exception as exc:
         print(f"[audio_mixer] OpenAI SDK SFX call fallback to HTTP: {exc}")
 
-    # 2. Прямой HTTP-запрос к /v1/audio/speech
     url = f"{RANVIK_BASE_URL}/audio/speech"
     body = json.dumps(
         {
@@ -164,10 +157,6 @@ def _build_looped_ambience_wav(
     target_dur: float,
     volume: float,
 ) -> bool:
-    """
-    Приводит сгенерированный или локальный звук к стерео 44100 Hz заданной длительности
-    с плавным зацикливанием и затуханием в конце.
-    """
     fade_out_start = max(0.5, float(target_dur) - 1.2)
     af = (
         f"aresample=44100,volume={volume:.3f},"
@@ -197,15 +186,10 @@ def _build_looped_ambience_wav(
 
 
 def _build_soft_synth_bed(out_wav: Path, target_dur: float, promo: bool) -> bool:
-    """
-    Мягкий локальный резервный фон (без режущих частот), если API-эффекты отключены или недоступны.
-    """
     fade_out_start = max(0.5, float(target_dur) - 1.2)
     if promo:
-        # Очень лёгкий тёплый фон для коммерческого ролика
         expr = "0.008*sin(2*PI*110*t)+0.005*sin(2*PI*165*t)"
     else:
-        # Спокойный глубокий эмбиент для художественного ролика
         expr = "0.015*sin(2*PI*82.4*t)+0.010*sin(2*PI*123.5*t)+0.006*sin(2*PI*164.8*t)"
 
     res = subprocess.run(
@@ -230,24 +214,44 @@ def _build_soft_synth_bed(out_wav: Path, target_dur: float, promo: bool) -> bool
 
 
 def mix_background_ambience(
-    video_in: Path,
-    video_out: Path,
-    work_dir: Path,
+    video_in: Union[Path, str],
+    video_out: Union[Path, str],
+    work_dir_or_dur: Union[Path, str, float],
+    work_dir_or_mode: Union[Path, str, None] = None,
     mode: str = "cinema_story",
     ambience_prompt: Optional[str] = None,
     enable_sfx: bool = True,
 ) -> Path:
     """
-    Накладывает звуковую атмосферу/эффект поверх готового видео с сохранением голоса сцены.
-    В режиме promo держит фон минимальным, чтобы речь и продающий посыл были максимально чёткими.
-    В режиме cinema добавляет атмосферный эмбиент (через elevenlabs-sound-effects-v3 при наличии ключа).
+    Поддерживает оба варианта вызова:
+    1) mix_background_ambience(video_in, video_out, work_dir, mode=..., ambience_prompt=..., enable_sfx=...)
+    2) mix_background_ambience(video_in, video_out, duration_sec, work_dir, mode=..., ambience_prompt=..., enable_sfx=...)
     """
-    work_dir = Path(work_dir)
-    work_dir.mkdir(parents=True, exist_ok=True)
-    promo = _is_promo_mode(mode)
-    total_dur = _probe_duration(video_in, fallback=48.0)
+    src_path = Path(video_in)
+    dst_path = Path(video_out)
 
-    # В коммерческом режиме по умолчанию не включаем навязчивый эмбиент, если явно не задан промпт и enable_sfx=True
+    if isinstance(work_dir_or_dur, (int, float)):
+        total_dur = max(2.0, float(work_dir_or_dur))
+        work_dir = Path(work_dir_or_mode) if work_dir_or_mode is not None else dst_path.parent
+    else:
+        work_dir = Path(work_dir_or_dur)
+        total_dur = _probe_duration(src_path, fallback=48.0)
+        if isinstance(work_dir_or_mode, str) and work_dir_or_mode:
+            mode = work_dir_or_mode
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if os.getenv("DISABLE_AUDIO_MIX", "").strip().lower() in ("1", "true", "yes"):
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(src_path), "-c", "copy", str(dst_path)],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        return dst_path
+
+    promo = _is_promo_mode(mode)
     if promo and not ambience_prompt:
         use_sfx = False
     else:
@@ -265,7 +269,6 @@ def mix_background_ambience(
 
     if use_sfx:
         raw_sfx = work_dir / "raw_sfx_elevenlabs.bin"
-        # Генерируем 15–20 сек (в пределах лимита 0.5..30s) с loop=True и зацикливаем на весь ролик
         gen_dur = min(20.0, max(5.0, round(min(total_dur, 20.0), 1)))
         ok = generate_sfx_elevenlabs(
             prompt=sfx_prompt,
@@ -282,16 +285,14 @@ def mix_background_ambience(
         built_amb = _build_soft_synth_bed(amb_wav, total_dur, promo=promo)
 
     if not built_amb or not amb_wav.exists():
-        # Копируем без изменений, если микшировать нечего
         subprocess.run(
-            ["ffmpeg", "-y", "-i", str(video_in), "-c", "copy", str(video_out)],
+            ["ffmpeg", "-y", "-i", str(src_path), "-c", "copy", str(dst_path)],
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        return video_out
+        return dst_path
 
-    # Сводим оригинальную дорожку (голос/видеозвук) и фоновую подложку
     filter_complex = (
         "[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[voice];"
         "[1:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[bg];"
@@ -303,7 +304,7 @@ def mix_background_ambience(
             "ffmpeg",
             "-y",
             "-i",
-            str(video_in),
+            str(src_path),
             "-i",
             str(amb_wav),
             "-filter_complex",
@@ -319,20 +320,20 @@ def mix_background_ambience(
             "-b:a",
             "160k",
             "-shortest",
-            str(video_out),
+            str(dst_path),
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
 
-    if res.returncode != 0 or not video_out.exists():
+    if res.returncode != 0 or not dst_path.exists() or dst_path.stat().st_size < 1024:
         print(f"[audio_mixer] amix fallback (copy original): {res.stderr[-300:]}")
         subprocess.run(
-            ["ffmpeg", "-y", "-i", str(video_in), "-c", "copy", str(video_out)],
+            ["ffmpeg", "-y", "-i", str(src_path), "-c", "copy", str(dst_path)],
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
 
-    return video_out
+    return dst_path
