@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -255,69 +256,65 @@ def _render_scene_clip(
         )
     vf = ",".join(vf_parts)
 
-    if asset_type == "video":
-        src_dur = probe_fn(asset_path, fallback=dur)
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-stream_loop",
-            "-1" if src_dur < dur else "0",
-            "-i",
-            asset_path,
-            "-i",
-            audio_wav,
-            "-vf",
-            vf,
-            "-t",
-            f"{dur:.2f}",
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "fast",
-            "-crf",
-            "23",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-shortest",
-            clip_mp4,
-        ]
-    else:
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-loop",
-            "1",
-            "-i",
-            asset_path,
-            "-i",
-            audio_wav,
-            "-vf",
-            vf,
-            "-t",
-            f"{dur:.2f}",
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "fast",
-            "-crf",
-            "23",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-shortest",
-            clip_mp4,
-        ]
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-stream_loop",
+        "-1",
+        "-i",
+        asset_path,
+        "-i",
+        audio_wav,
+        "-vf",
+        vf,
+        "-t",
+        f"{dur:.2f}",
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "23",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-shortest",
+        clip_mp4,
+    ] if asset_type == "video" else [
+        "ffmpeg",
+        "-y",
+        "-loop",
+        "1",
+        "-i",
+        asset_path,
+        "-i",
+        audio_wav,
+        "-vf",
+        vf,
+        "-t",
+        f"{dur:.2f}",
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "23",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-shortest",
+        clip_mp4,
+    ]
 
     _run_cmd(cmd, f"render scene {idx}")
     actual_dur = probe_fn(clip_mp4, fallback=dur)
@@ -460,8 +457,13 @@ def main() -> None:
     if not output_mp4.exists() or output_mp4.stat().st_size < 1024:
         raise RuntimeError(f"Final output MP4 is missing or empty: {output_mp4}")
 
+    mirror_mp4 = Path("output/final_9x16.mp4")
+    mirror_mp4.parent.mkdir(parents=True, exist_ok=True)
+    if mirror_mp4.resolve() != output_mp4.resolve():
+        shutil.copy2(str(output_mp4), str(mirror_mp4))
+
     final_dur = _probe_duration_fallback(str(output_mp4), fallback=total_dur)
-    print(f"Rendered successfully: {output_mp4} ({output_mp4.stat().st_size} bytes, ~{final_dur:.1f}s)")
+    print(f"[render_video] Done: {output_mp4.resolve()} ({final_dur:.1f}s)")
 
 
 if __name__ == "__main__":
