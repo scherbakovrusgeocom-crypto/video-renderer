@@ -2,62 +2,141 @@ import asyncio
 import os
 import re
 import subprocess
+import unicodedata
+from typing import Tuple
+
+
+def sanitize_caption_glyphs(text: str) -> str:
+    """
+    Убирает символы, эмодзи и нестандартные знаки, из-за которых в drawtext / шрифтах
+    появляется символ '□' или ломается строка.
+    """
+    s = str(text or "")
+    s = unicodedata.normalize("NFKC", s)
+
+    # Заменяем типографские кавычки/тире/многоточия на безопасные эквиваленты
+    replacements = {
+        "\u2014": "-",  # —
+        "\u2013": "-",  # –
+        "\u2212": "-",  # −
+        "\u00ab": '"',  # «
+        "\u00bb": '"',  # »
+        "\u201c": '"',  # “
+        "\u201d": '"',  # ”
+        "\u2018": "'",  # ‘
+        "\u2019": "'",  # ’
+        "\u2026": "...",  # …
+        "\u00a0": " ",  # неразрывный пробел
+    }
+    for src, dst in replacements.items():
+        s = s.replace(src, dst)
+
+    cleaned_chars = []
+    for ch in s:
+        cat = unicodedata.category(ch)
+        code = ord(ch)
+        # Отбрасываем суррогаты и символы/модификаторы (So, Sk, Cs, Co, Cn), кроме базовой пунктуации
+        if cat.startswith(("C", "S")):
+            if ch in {"\n", "\r", "\t"}:
+                cleaned_chars.append(" ")
+            continue
+        if code > 0xFFFF and cat != "L":
+            continue
+        cleaned_chars.append(ch)
+
+    s = "".join(cleaned_chars)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
 
 
 def clean_speech_text(text: str) -> str:
+    """
+    Очищает текст от JSON-структур, служебных полей сценария и мусорных символов,
+    чтобы озвучка и титры не читали разметку.
+    """
     s = str(text or "")
+    s = re.sub(r"```(?:json|text)?|```", " ", s, flags=re.I)
     s = re.sub(r"[{}\[\]`]", " ", s)
     s = re.sub(
-        r"\b(scene_number|visual_prompt|voiceover|caption|title)\s*:\s*",
+        r"\b(?:scene_number|scene|visual_prompt|voiceover|caption|title|mode|role|cta)\s*:\s*",
         " ",
         s,
         flags=re.I,
     )
-    s = re.sub(r"\s+", " ", s).strip()
+    s = sanitize_caption_glyphs(s)
     return s
 
 
-def sanitize_subtitle_text(text: str, fallback: str = "") -> str:
-    s = str(text or "").replace("ё", "е").replace("Ё", "Е")
-    s = re.sub(r"[^0-9A-Za-zА-Яа-я\s.,!?:;\-–—…\"'()]", " ", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    if not s and fallback:
-        return sanitize_subtitle_text(fallback, "")
-    return s
-
-
-def wrap_caption(text: str, max_chars: int = 23, max_lines: int = 2) -> str:
-    words = sanitize_subtitle_text(text).split()
+def wrap_caption(text: str, max_chars: int = 24, max_lines: int = 2) -> str:
+    """
+    Разбивает текст субтитров на короткие строки под вертикальный кадр 1080x1920.
+    """
+    words = clean_speech_text(text).split()
     if not words:
         return ""
+
     lines = []
     cur = ""
-    for w in words:
-        cand = f"{cur} {w}".strip()
+    truncated = False
+
+    for idx, word in enumerate(words):
+        if len(word) > max_chars:
+            part = word[:max_chars]
+            if cur:
+                lines.append(cur)
+                cur = ""
+                if len(lines) >= max_lines:
+                    truncated = True
+                    break
+            lines.append(part)
+            if len(word) > max_chars or idx < len(words) - 1:
+                if len(lines) >= max_lines:
+                    truncated = idx < len(words) - 1 or len(word) > max_chars
+                    break
+            continue
+
+        cand = f"{cur} {word}".strip() if cur else word
         if len(cand) <= max_chars:
             cur = cand
         else:
-            if cur:
-                lines.append(cur)
+            lines.append(cur)
             if len(lines) >= max_lines:
+                truncated = True
+                cur = ""
                 break
-            cur = w[:max_chars]
+            cur = word
+
     if cur and len(lines) < max_lines:
         lines.append(cur)
-    out = "\n".join(lines)
-    if len(" ".join(lines)) < len(" ".join(words)):
-        out = out.rstrip(".!?…") + "…"
-    return out
+    elif cur and len(lines) >= max_lines:
+        truncated = True
+
+    if truncated and lines:
+        last = lines[-1].rstrip(".!?,;:- ")
+        if len(last) >= max_chars:
+            last = last[: max(1, max_chars - 1)].rstrip()
+        lines[-1] = f"{last}..."
+
+    return "\n".join(lines[:max_lines])
 
 
 def escape_drawtext(text: str) -> str:
-    t = str(text or "").replace("\\", "\\\\")
-    t = t.replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
+    """
+    Экранирует строку для фильтра drawtext в FFmpeg.
+    """
+    t = sanitize_caption_glyphs(text)
+    t = t.replace("\\", "\\\\")
+    t = t.replace(":", "\\:")
+    t = t.replace("'", "\\'")
+    t = t.replace("%", "\\%")
     t = t.replace("\r\n", "\n").replace("\r", "\n")
     return t.strip()
 
 
 def probe_duration(path: str, fallback: float = 6.0) -> float:
+    """
+    Измеряет длительность аудио/видео файла через ffprobe.
+    """
     try:
         r = subprocess.run(
             [
@@ -76,34 +155,34 @@ def probe_duration(path: str, fallback: float = 6.0) -> float:
             timeout=15,
         )
         if r.returncode == 0 and r.stdout.strip():
-            return max(1.5, float(r.stdout.strip()))
+            val = float(r.stdout.strip())
+            if val > 0.2:
+                return val
     except Exception:
         pass
-    return fallback
+    return float(fallback)
 
 
-async def _synth_edge(text: str, out_mp3: str, voice: str):
+async def _synth_edge(text: str, out_mp3: str, voice: str, rate: str):
     import edge_tts
 
-    comm = edge_tts.Communicate(text=text, voice=voice, rate="+3%")
+    comm = edge_tts.Communicate(text=text, voice=voice, rate=rate)
     await comm.save(out_mp3)
 
 
-def _synth_gtts(text: str, out_mp3: str) -> bool:
+def _synth_gtts(text: str, out_mp3: str, lang: str = "ru") -> bool:
     try:
         from gtts import gTTS
 
-        tts = gTTS(text=text, lang="ru")
+        tts = gTTS(text=text, lang=lang, slow=False)
         tts.save(out_mp3)
-        return os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 500
+        return os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 300
     except Exception as exc:
         print(f"[voice_and_subs] gTTS fallback failed: {exc}")
         return False
 
 
-def _mp3_to_wav(mp3_path: str, out_wav: str, min_dur_sec: float) -> float:
-    tts_dur = probe_duration(mp3_path, fallback=min_dur_sec)
-    target_dur = max(float(min_dur_sec), tts_dur + 0.45)
+def _normalize_mp3_to_wav(mp3_path: str, out_wav: str, target_dur: float) -> bool:
     res = subprocess.run(
         [
             "ffmpeg",
@@ -122,31 +201,51 @@ def _mp3_to_wav(mp3_path: str, out_wav: str, min_dur_sec: float) -> float:
         stderr=subprocess.PIPE,
         text=True,
     )
-    if res.returncode == 0 and os.path.exists(out_wav) and os.path.getsize(out_wav) > 500:
-        return target_dur
-    raise RuntimeError(res.stderr or "ffmpeg failed converting mp3 to wav")
+    return res.returncode == 0 and os.path.exists(out_wav) and os.path.getsize(out_wav) > 500
 
 
-def make_scene_audio(text: str, out_wav: str, min_dur_sec: float) -> float:
-    clean = clean_speech_text(text) or "Смотрите подробности"
+def _voice_rate_for_mode(mode: str) -> str:
+    m = str(mode or "").strip().lower()
+    if m in {"promo", "promo_link", "commercial", "ad"}:
+        return "+6%"
+    if m in {"cinema", "cinema_story", "cinema_photo", "story", "art"}:
+        return "-2%"
+    return "+2%"
+
+
+def make_scene_audio(
+    text: str,
+    out_wav: str,
+    min_dur_sec: float,
+    mode: str = "cinema_story",
+) -> Tuple[float, str]:
+    """
+    Генерирует звуковую дорожку сцены и возвращает (итоговая_длительность_сек, источник_озвучки).
+    Гарантирует, что речь не обрывается и сцена не уходит в пустую тишину без попытки резерва.
+    """
+    spoken = clean_speech_text(text) or "Смотрите подробности"
     mp3_path = out_wav + ".mp3"
+    rate = _voice_rate_for_mode(mode)
     voices = ["ru-RU-DmitryNeural", "ru-RU-SvetlanaNeural"]
 
     for voice in voices:
         try:
-            asyncio.run(_synth_edge(clean, mp3_path, voice))
-            if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 500:
-                return _mp3_to_wav(mp3_path, out_wav, min_dur_sec)
+            asyncio.run(_synth_edge(spoken, mp3_path, voice=voice, rate=rate))
+            if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 400:
+                speech_dur = probe_duration(mp3_path, fallback=min_dur_sec)
+                target_dur = max(float(min_dur_sec), round(speech_dur + 0.45, 2))
+                if _normalize_mp3_to_wav(mp3_path, out_wav, target_dur):
+                    return target_dur, f"edge_tts:{voice}"
         except Exception as exc:
             print(f"[voice_and_subs] edge-tts ({voice}) failed: {exc}")
 
-    if _synth_gtts(clean, mp3_path):
-        try:
-            return _mp3_to_wav(mp3_path, out_wav, min_dur_sec)
-        except Exception as exc:
-            print(f"[voice_and_subs] gTTS wav conversion failed: {exc}")
+    if _synth_gtts(spoken, mp3_path, lang="ru"):
+        speech_dur = probe_duration(mp3_path, fallback=min_dur_sec)
+        target_dur = max(float(min_dur_sec), round(speech_dur + 0.45, 2))
+        if _normalize_mp3_to_wav(mp3_path, out_wav, target_dur):
+            return target_dur, "gtts_fallback"
 
-    dur = max(3.5, float(min_dur_sec))
+    fallback_dur = max(3.5, float(min_dur_sec))
     subprocess.run(
         [
             "ffmpeg",
@@ -156,11 +255,11 @@ def make_scene_audio(text: str, out_wav: str, min_dur_sec: float) -> float:
             "-i",
             "anullsrc=r=44100:cl=stereo",
             "-t",
-            f"{dur:.2f}",
+            f"{fallback_dur:.2f}",
             out_wav,
         ],
         check=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    return dur
+    return fallback_dur, "silent_fallback"
