@@ -3,7 +3,7 @@ import os
 import re
 import subprocess
 import unicodedata
-from typing import Tuple
+from typing import Optional, Tuple
 
 
 def sanitize_caption_glyphs(text: str) -> str:
@@ -14,7 +14,6 @@ def sanitize_caption_glyphs(text: str) -> str:
     s = str(text or "")
     s = unicodedata.normalize("NFKC", s)
 
-    # Заменяем типографские кавычки/тире/многоточия на безопасные эквиваленты
     replacements = {
         "\u2014": "-",  # —
         "\u2013": "-",  # –
@@ -35,7 +34,6 @@ def sanitize_caption_glyphs(text: str) -> str:
     for ch in s:
         cat = unicodedata.category(ch)
         code = ord(ch)
-        # Отбрасываем суррогаты и символы/модификаторы (So, Sk, Cs, Co, Cn), кроме базовой пунктуации
         if cat.startswith(("C", "S")):
             if ch in {"\n", "\r", "\t"}:
                 cleaned_chars.append(" ")
@@ -63,8 +61,7 @@ def clean_speech_text(text: str) -> str:
         s,
         flags=re.I,
     )
-    s = sanitize_caption_glyphs(s)
-    return s
+    return sanitize_caption_glyphs(s)
 
 
 def wrap_caption(text: str, max_chars: int = 24, max_lines: int = 2) -> str:
@@ -89,10 +86,9 @@ def wrap_caption(text: str, max_chars: int = 24, max_lines: int = 2) -> str:
                     truncated = True
                     break
             lines.append(part)
-            if len(word) > max_chars or idx < len(words) - 1:
-                if len(lines) >= max_lines:
-                    truncated = idx < len(words) - 1 or len(word) > max_chars
-                    break
+            if len(lines) >= max_lines:
+                truncated = len(word) > max_chars or idx < len(words) - 1
+                break
             continue
 
         cand = f"{cur} {word}".strip() if cur else word
@@ -163,6 +159,32 @@ def probe_duration(path: str, fallback: float = 6.0) -> float:
     return float(fallback)
 
 
+def choose_voice_and_rate(
+    mode: str = "cinema_story",
+    role: str = "",
+    scene_index: int = 1,
+) -> Tuple[str, str]:
+    """
+    Автоматически подбирает голос и темп речи под тип ролика (промо vs кино)
+    и роль сцены (хук, развитие/кульминация, финал).
+    """
+    m = str(mode or "").strip().lower()
+    r = str(role or "").strip().lower()
+    is_promo = m in {"promo", "promo_link", "commercial", "ad"}
+
+    if is_promo:
+        if r in {"cta", "outro", "hook"}:
+            return "ru-RU-SvetlanaNeural", "+8%"
+        return "ru-RU-DmitryNeural", "+6%"
+
+    # Художественный / кино-режим
+    if r in {"climax", "twist", "hook"} or scene_index == 1:
+        return "ru-RU-DmitryNeural", "-1%"
+    if r in {"reflection", "atmosphere", "outro"}:
+        return "ru-RU-SvetlanaNeural", "-3%"
+    return "ru-RU-DmitryNeural", "-2%"
+
+
 async def _synth_edge(text: str, out_mp3: str, voice: str, rate: str):
     import edge_tts
 
@@ -204,31 +226,30 @@ def _normalize_mp3_to_wav(mp3_path: str, out_wav: str, target_dur: float) -> boo
     return res.returncode == 0 and os.path.exists(out_wav) and os.path.getsize(out_wav) > 500
 
 
-def _voice_rate_for_mode(mode: str) -> str:
-    m = str(mode or "").strip().lower()
-    if m in {"promo", "promo_link", "commercial", "ad"}:
-        return "+6%"
-    if m in {"cinema", "cinema_story", "cinema_photo", "story", "art"}:
-        return "-2%"
-    return "+2%"
-
-
 def make_scene_audio(
     text: str,
     out_wav: str,
     min_dur_sec: float,
     mode: str = "cinema_story",
+    role: str = "",
+    scene_index: int = 1,
+    preferred_voice: Optional[str] = None,
 ) -> Tuple[float, str]:
     """
     Генерирует звуковую дорожку сцены и возвращает (итоговая_длительность_сек, источник_озвучки).
-    Гарантирует, что речь не обрывается и сцена не уходит в пустую тишину без попытки резерва.
     """
     spoken = clean_speech_text(text) or "Смотрите подробности"
     mp3_path = out_wav + ".mp3"
-    rate = _voice_rate_for_mode(mode)
-    voices = ["ru-RU-DmitryNeural", "ru-RU-SvetlanaNeural"]
+    auto_voice, rate = choose_voice_and_rate(mode=mode, role=role, scene_index=scene_index)
 
-    for voice in voices:
+    candidates = []
+    if preferred_voice:
+        candidates.append(preferred_voice)
+    for v in (auto_voice, "ru-RU-DmitryNeural", "ru-RU-SvetlanaNeural"):
+        if v not in candidates:
+            candidates.append(v)
+
+    for voice in candidates:
         try:
             asyncio.run(_synth_edge(spoken, mp3_path, voice=voice, rate=rate))
             if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 400:
