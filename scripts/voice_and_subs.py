@@ -7,25 +7,21 @@ from typing import Optional, Tuple
 
 
 def sanitize_caption_glyphs(text: str) -> str:
-    """
-    Убирает символы, эмодзи и нестандартные знаки, из-за которых в drawtext / шрифтах
-    появляется символ '□' или ломается строка.
-    """
     s = str(text or "")
     s = unicodedata.normalize("NFKC", s)
 
     replacements = {
-        "\u2014": "-",  # —
-        "\u2013": "-",  # –
-        "\u2212": "-",  # −
-        "\u00ab": '"',  # «
-        "\u00bb": '"',  # »
-        "\u201c": '"',  # “
-        "\u201d": '"',  # ”
-        "\u2018": "'",  # ‘
-        "\u2019": "'",  # ’
-        "\u2026": "...",  # …
-        "\u00a0": " ",  # неразрывный пробел
+        "\u2014": "-",
+        "\u2013": "-",
+        "\u2212": "-",
+        "\u00ab": '"',
+        "\u00bb": '"',
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u2026": "...",
+        "\u00a0": " ",
     }
     for src, dst in replacements.items():
         s = s.replace(src, dst)
@@ -48,10 +44,6 @@ def sanitize_caption_glyphs(text: str) -> str:
 
 
 def clean_speech_text(text: str) -> str:
-    """
-    Очищает текст от JSON-структур, служебных полей сценария и мусорных символов,
-    чтобы озвучка и титры не читали разметку.
-    """
     s = str(text or "")
     s = re.sub(r"```(?:json|text)?|```", " ", s, flags=re.I)
     s = re.sub(r"[{}\[\]`]", " ", s)
@@ -65,9 +57,6 @@ def clean_speech_text(text: str) -> str:
 
 
 def wrap_caption(text: str, max_chars: int = 24, max_lines: int = 2) -> str:
-    """
-    Разбивает текст субтитров на короткие строки под вертикальный кадр 1080x1920.
-    """
     words = clean_speech_text(text).split()
     if not words:
         return ""
@@ -117,9 +106,6 @@ def wrap_caption(text: str, max_chars: int = 24, max_lines: int = 2) -> str:
 
 
 def escape_drawtext(text: str) -> str:
-    """
-    Экранирует строку для фильтра drawtext в FFmpeg.
-    """
     t = sanitize_caption_glyphs(text)
     t = t.replace("\\", "\\\\")
     t = t.replace(":", "\\:")
@@ -130,9 +116,6 @@ def escape_drawtext(text: str) -> str:
 
 
 def probe_duration(path: str, fallback: float = 6.0) -> float:
-    """
-    Измеряет длительность аудио/видео файла через ffprobe.
-    """
     try:
         r = subprocess.run(
             [
@@ -164,10 +147,6 @@ def choose_voice_and_rate(
     role: str = "",
     scene_index: int = 1,
 ) -> Tuple[str, str]:
-    """
-    Автоматически подбирает голос и темп речи под тип ролика (промо vs кино)
-    и роль сцены (хук, развитие/кульминация, финал).
-    """
     m = str(mode or "").strip().lower()
     r = str(role or "").strip().lower()
     is_promo = m in {"promo", "promo_link", "commercial", "ad"}
@@ -177,7 +156,6 @@ def choose_voice_and_rate(
             return "ru-RU-SvetlanaNeural", "+8%"
         return "ru-RU-DmitryNeural", "+6%"
 
-    # Художественный / кино-режим
     if r in {"climax", "twist", "hook"} or scene_index == 1:
         return "ru-RU-DmitryNeural", "-1%"
     if r in {"reflection", "atmosphere", "outro"}:
@@ -235,9 +213,6 @@ def make_scene_audio(
     scene_index: int = 1,
     preferred_voice: Optional[str] = None,
 ) -> Tuple[float, str]:
-    """
-    Генерирует звуковую дорожку сцены и возвращает (итоговая_длительность_сек, источник_озвучки).
-    """
     spoken = clean_speech_text(text) or "Смотрите подробности"
     mp3_path = out_wav + ".mp3"
     auto_voice, rate = choose_voice_and_rate(mode=mode, role=role, scene_index=scene_index)
