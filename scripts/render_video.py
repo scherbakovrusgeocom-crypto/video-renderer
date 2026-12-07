@@ -1,4 +1,3 @@
-import asyncio
 import json
 import os
 import re
@@ -6,331 +5,392 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
-SCRIPTS_DIR = Path(__file__).resolve().parent
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+from audio_mixer import mix_background_ambience
+from voice_and_subs import (
+    clean_speech_text,
+    escape_drawtext,
+    make_scene_audio,
+    probe_duration,
+    wrap_caption,
+)
 
-
-def _run_cmd(cmd: list[str], label: str = "ffmpeg") -> None:
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if res.returncode != 0:
-        raise RuntimeError(f"{label} failed ({res.returncode}): {' '.join(cmd)}\nSTDERR: {res.stderr[-800:]}")
-
-
-def _clean_text(text: str) -> str:
-    s = str(text or "")
-    s = re.sub(r"[{}\[\]`]", " ", s)
-    s = re.sub(r"\b(scene_number|visual_prompt|voiceover|caption|title|role|duration_sec)\s*:\s*", " ", s, flags=re.I)
-    s = re.sub(r"\s+", " ", s).strip()
-    return s
+WIDTH = 1080
+HEIGHT = 1920
+FPS = 30
+FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 
 
-def _wrap_caption_fallback(text: str, max_chars: int = 22, max_lines: int = 2) -> str:
-    words = _clean_text(text).split()
-    if not words:
-        return ""
-    lines = []
-    cur = ""
-    for w in words:
-        cand = f"{cur} {w}".strip()
-        if len(cand) <= max_chars:
-            cur = cand
-        else:
-            if cur:
-                lines.append(cur)
-            if len(lines) >= max_lines:
-                break
-            cur = w[:max_chars]
-    if cur and len(lines) < max_lines:
-        lines.append(cur)
-    return "\n".join(lines)
+def _find_font() -> str:
+    candidates = [
+        FONT_PATH,
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ]
+    for p in candidates:
+        if os.path.exists(p) and os.path.getsize(p) > 1000:
+            return p
+    return ""
 
 
-def _escape_drawtext_fallback(text: str) -> str:
-    t = str(text or "").replace("\\", "\\\\")
-    t = t.replace(":", "\\:").replace("'", "").replace('"', "").replace("%", "\\%")
-    t = t.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
-    return t.strip()
-
-
-def _probe_duration_fallback(path: str, fallback: float = 6.0) -> float:
+def _load_payload(path: Path) -> Dict[str, Any]:
+    if not path.exists():
+        return {}
+    raw = path.read_text(encoding="utf-8", errors="ignore").strip()
+    if not raw:
+        return {}
     try:
-        r = subprocess.run(
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            if isinstance(obj.get("client_payload"), dict):
+                return obj["client_payload"]
+            return obj
+    except Exception:
+        pass
+    return {}
+
+
+def _extract_scenes(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    scenario = payload.get("scenario") if isinstance(payload.get("scenario"), dict) else {}
+    raw_scenes = (
+        scenario.get("scenes")
+        or payload.get("scenes")
+        or []
+    )
+    scenes: List[Dict[str, Any]] = []
+    if isinstance(raw_scenes, list):
+        for idx, item in enumerate(raw_scenes, start=1):
+            if isinstance(item, dict):
+                scenes.append(
+                    {
+                        "scene_number": item.get("scene_number") or idx,
+                        "role": str(item.get("role") or ""),
+                        "voiceover": str(
+                            item.get("voiceover")
+                            or item.get("narration")
+                            or item.get("text")
+                            or ""
+                        ),
+                        "caption": str(
+                            item.get("caption")
+                            or item.get("subtitle")
+                            or item.get("voiceover")
+                            or ""
+                        ),
+                        "visual_prompt": str(
+                            item.get("visual_prompt")
+                            or item.get("prompt")
+                            or item.get("visual")
+                            or ""
+                        ),
+                        "duration_sec": float(item.get("duration_sec") or item.get("duration") or 6.0),
+                    }
+                )
+            elif isinstance(item, str) and item.strip():
+                scenes.append(
+                    {
+                        "scene_number": idx,
+                        "role": "",
+                        "voiceover": item.strip(),
+                        "caption": item.strip(),
+                        "visual_prompt": item.strip(),
+                        "duration_sec": 6.0,
+                    }
+                )
+
+    if not scenes:
+        fallback_text = (
+            str(scenario.get("hook") or "")
+            + " "
+            + str(scenario.get("body") or "")
+            + " "
+            + str(scenario.get("cta") or "")
+            or str(payload.get("source_input") or "")
+            or "Смотрите интересную историю и подробности."
+        ).strip()
+        chunks = [p.strip() for p in re.split(r"(?<=[.!?])\s+", fallback_text) if p.strip()]
+        if not chunks:
+            chunks = [fallback_text]
+        for idx, ch in enumerate(chunks[:6], start=1):
+            scenes.append(
+                {
+                    "scene_number": idx,
+                    "role": "hook" if idx == 1 else ("cta" if idx == len(chunks[:6]) else "body"),
+                    "voiceover": ch,
+                    "caption": ch,
+                    "visual_prompt": f"{payload.get('source_input') or 'story scene'} — {ch}",
+                    "duration_sec": 6.0,
+                }
+            )
+    return scenes
+
+
+def _fetch_assets(payload: Dict[str, Any], scenes: List[Dict[str, Any]], work_dir: Path) -> List[Dict[str, Any]]:
+    try:
+        import media_fetcher  # type: ignore
+
+        for fn_name in ("prepare_scene_assets", "fetch_media_for_scenes", "build_scene_assets"):
+            fn = getattr(media_fetcher, fn_name, None)
+            if callable(fn):
+                res = fn(payload=payload, scenes=scenes, work_dir=work_dir)
+                if isinstance(res, list) and res:
+                    return res
+    except Exception as exc:
+        print(f"[render_video] media_fetcher notice: {exc}")
+
+    # Резервный локальный кадр, если media_fetcher не вернул ассетов
+    assets: List[Dict[str, Any]] = []
+    img_path = work_dir / "fallback_bg.png"
+    if not img_path.exists():
+        subprocess.run(
             [
-                "ffprobe",
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-                str(path),
+                "ffmpeg",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c=0x141923:s={WIDTH}x{HEIGHT}:d=2",
+                "-frames:v",
+                "1",
+                str(img_path),
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            timeout=15,
         )
-        if r.returncode == 0 and r.stdout.strip():
-            val = float(r.stdout.strip())
-            if val > 0.2:
-                return val
-    except Exception:
-        pass
-    return float(fallback)
+    for _ in scenes:
+        assets.append({"type": "image", "kind": "image", "path": str(img_path)})
+    return assets
 
 
-async def _synth_edge_fallback(text: str, out_mp3: str, voice: str = "ru-RU-DmitryNeural") -> None:
-    import edge_tts
+def _split_subtitle_chunks(text: str, total_dur: float) -> List[Tuple[float, float, str]]:
+    cleaned = clean_speech_text(text)
+    if not cleaned:
+        return []
 
-    comm = edge_tts.Communicate(text=text, voice=voice)
-    await comm.save(out_mp3)
+    words = cleaned.split()
+    groups: List[str] = []
+    cur: List[str] = []
+    for w in words:
+        cur.append(w)
+        if len(cur) >= 4 or len(" ".join(cur)) >= 26:
+            groups.append(" ".join(cur))
+            cur = []
+    if cur:
+        if groups and len(cur) == 1 and len(groups[-1]) + len(cur[0]) <= 28:
+            groups[-1] = f"{groups[-1]} {cur[0]}"
+        else:
+            groups.append(" ".join(cur))
 
-
-def _make_scene_audio_fallback(text: str, out_wav: str, min_dur_sec: float) -> tuple[float, str]:
-    clean = _clean_text(text) or "Смотрите детали"
-    mp3_path = out_wav + ".mp3"
-    try:
-        asyncio.run(_synth_edge_fallback(clean, mp3_path, "ru-RU-DmitryNeural"))
-        if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 500:
-            tts_dur = _probe_duration_fallback(mp3_path, fallback=min_dur_sec)
-            dur = max(float(min_dur_sec), round(tts_dur + 0.4, 2))
-            _run_cmd(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-i",
-                    mp3_path,
-                    "-af",
-                    f"apad=whole_dur={dur:.2f},aresample=44100",
-                    "-ac",
-                    "2",
-                    "-t",
-                    f"{dur:.2f}",
-                    out_wav,
-                ],
-                "ffmpeg audio",
-            )
-            return dur, "edge_tts:ru-RU-DmitryNeural"
-    except Exception as exc:
-        print(f"[render_video] TTS fallback to silence: {exc}")
-
-    dur = max(3.5, float(min_dur_sec))
-    _run_cmd(
-        [
-            "ffmpeg",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "anullsrc=r=44100:cl=stereo",
-            "-t",
-            f"{dur:.2f}",
-            out_wav,
-        ],
-        "ffmpeg silence",
-    )
-    return dur, "silent_fallback"
-
-
-def _make_solid_image(dest_jpg: Path, idx: int) -> str:
-    colors = ["#0f2027", "#141e30", "#1f1c2c", "#182848"]
-    bg = colors[idx % len(colors)]
-    _run_cmd(
-        [
-            "ffmpeg",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            f"color=c={bg}:s=1080x1920:d=1",
-            "-frames:v",
-            "1",
-            "-q:v",
-            "2",
-            str(dest_jpg),
-        ],
-        "ffmpeg bg",
-    )
-    return str(dest_jpg)
-
-
-def _normalize_assets(scenes: list[dict], media_urls: list[str], work_dir: Path, mode: str) -> list[dict]:
-    try:
-        from media_fetcher import prepare_scene_assets
-
-        prepared = prepare_scene_assets(scenes, media_urls, work_dir, mode=mode)
-        if isinstance(prepared, list) and len(prepared) >= len(scenes):
-            ok_items = []
-            for item in prepared:
-                if isinstance(item, dict) and item.get("path") and os.path.exists(str(item["path"])):
-                    kind = str(item.get("kind") or item.get("type") or "image").lower()
-                    ok_items.append(
-                        {
-                            "kind": kind,
-                            "type": kind,
-                            "path": str(item["path"]),
-                            "source": item.get("source", "prepared"),
-                        }
-                    )
-            if len(ok_items) >= len(scenes):
-                return ok_items
-    except Exception as exc:
-        print(f"[render_video] prepare_scene_assets fallback: {exc}")
-
-    assets_dir = work_dir / "assets"
-    assets_dir.mkdir(parents=True, exist_ok=True)
-    out = []
-    for idx in range(len(scenes)):
-        img_p = assets_dir / f"fallback_{idx}.jpg"
-        _make_solid_image(img_p, idx)
-        out.append({"kind": "image", "type": "image", "path": str(img_p), "source": "fallback"})
+    n = max(1, len(groups))
+    step = max(0.8, float(total_dur) / n)
+    out: List[Tuple[float, float, str]] = []
+    for i, g in enumerate(groups):
+        wrapped = wrap_caption(g, max_chars=20, max_lines=2)
+        if not wrapped:
+            continue
+        start = round(i * step, 2)
+        end = round(min(float(total_dur), (i + 1) * step), 2)
+        if end <= start:
+            end = round(min(float(total_dur), start + 0.8), 2)
+        out.append((start, end, wrapped))
     return out
 
 
-def _render_scene_clip(
-    scene: dict,
+def _build_subtitle_filter(text: str, total_dur: float, font_path: str) -> str:
+    if not font_path:
+        return ""
+    chunks = _split_subtitle_chunks(text, total_dur)
+    if not chunks:
+        return ""
+
+    filters: List[str] = []
+    for start, end, chunk in chunks:
+        esc = escape_drawtext(chunk)
+        if not esc:
+            continue
+        draw = (
+            f"drawtext=fontfile='{font_path}':text='{esc}':"
+            f"fontcolor=white:fontsize=54:line_spacing=10:"
+            f"borderw=4:bordercolor=black@0.85:"
+            f"box=1:boxcolor=black@0.42:boxborderw=16:"
+            f"x=(w-text_w)/2:y=h-430:"
+            f"enable='between(t,{start:.2f},{end:.2f})'"
+        )
+        filters.append(draw)
+    return ",".join(filters)
+
+
+def _render_single_scene(
     idx: int,
-    asset: dict,
+    scene: Dict[str, Any],
+    asset: Dict[str, Any],
+    payload: Dict[str, Any],
     work_dir: Path,
-    fallback_title: str,
-    mode: str,
-    make_audio_fn,
-    wrap_fn,
-    escape_fn,
-    probe_fn,
-) -> tuple[str, float]:
-    target_dur = int(scene.get("duration_sec") or 7)
-    target_dur = max(3, min(target_dur, 15))
-
-    voice_text = _clean_text(scene.get("voiceover") or scene.get("caption") or fallback_title or f"Сцена {idx + 1}")
-    raw_cap = scene.get("caption") or voice_text or f"СЦЕНА {idx + 1}"
-    wrapped_cap = wrap_fn(raw_cap, max_chars=22, max_lines=2)
-    single_line_cap = " ".join(str(wrapped_cap or "").splitlines()).strip()
-    cap_esc = escape_fn(single_line_cap)
-
-    audio_wav = str(work_dir / f"scene_{idx}_audio.wav")
+    font_path: str,
+) -> Optional[Path]:
+    mode = str(payload.get("mode") or payload.get("content_mode") or "cinema_story").strip()
     role = str(scene.get("role") or "")
-    try:
-        audio_raw = make_audio_fn(
-            voice_text,
-            audio_wav,
-            float(target_dur),
-            mode=mode,
-            role=role,
-            scene_index=idx + 1,
-        )
-    except TypeError:
-        audio_raw = make_audio_fn(voice_text, audio_wav, float(target_dur))
+    min_dur = float(scene.get("duration_sec") or 6.0)
+    voice_text = str(scene.get("voiceover") or scene.get("caption") or "").strip()
+    caption_text = str(scene.get("caption") or scene.get("voiceover") or "").strip()
 
-    if isinstance(audio_raw, (tuple, list)):
-        dur_val = audio_raw[0] if len(audio_raw) > 0 else target_dur
-        audio_src = audio_raw[1] if len(audio_raw) > 1 else "unknown"
+    audio_wav = work_dir / f"scene_{idx:02d}.wav"
+    dur, voice_src = make_scene_audio(
+        text=voice_text,
+        out_wav=str(audio_wav),
+        min_dur_sec=min_dur,
+        mode=mode,
+        role=role,
+        scene_index=idx,
+    )
+    dur = max(3.0, min(float(dur or min_dur), 16.0))
+
+    asset_path_str = str(asset.get("path") or asset.get("file_path") or "").strip()
+    asset_path = Path(asset_path_str) if asset_path_str else None
+    kind = str(asset.get("kind") or asset.get("type") or "").lower()
+
+    is_video = bool(
+        asset_path
+        and asset_path.exists()
+        and (kind == "video" or asset_path.suffix.lower() in {".mp4", ".mov", ".webm", ".mkv"})
+    )
+    is_image = bool(
+        asset_path
+        and asset_path.exists()
+        and not is_video
+    )
+
+    out_clip = work_dir / f"clip_{idx:02d}.mp4"
+    sub_filter = _build_subtitle_filter(caption_text, dur, font_path)
+
+    if is_video and asset_path is not None:
+        v_chain = (
+            f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
+            f"crop={WIDTH}:{HEIGHT},fps={FPS},setsar=1,format=yuv420p"
+        )
+        if sub_filter:
+            v_chain = f"{v_chain},{sub_filter}"
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-stream_loop",
+            "-1",
+            "-i",
+            str(asset_path),
+            "-i",
+            str(audio_wav),
+            "-t",
+            f"{dur:.2f}",
+            "-vf",
+            v_chain,
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            "-shortest",
+            str(out_clip),
+        ]
+    elif is_image and asset_path is not None:
+        # Плавное движение камеры через crop/scale на высоком разрешении с шагом по кадрам
+        zoom_end = 1.12 if (idx % 2 == 1) else 1.10
+        pan_x = "(iw-ow)*0.5" if (idx % 3 == 0) else ("(iw-ow)*(t/" + f"{max(1.0, dur):.2f})" if idx % 2 == 1 else "(iw-ow)*(1-t/" + f"{max(1.0, dur):.2f})")
+        pan_y = "(ih-oh)*0.45"
+        v_chain = (
+            f"scale=iw*1.18:ih*1.18,scale='if(gt(a,{WIDTH}/{HEIGHT}),-1,{WIDTH})':'if(gt(a,{WIDTH}/{HEIGHT}),{HEIGHT},-1)',"
+            f"crop=w='min(iw,{WIDTH}*({zoom_end}-0.10*t/{max(1.0, dur):.2f}))':h='min(ih,{HEIGHT}*({zoom_end}-0.10*t/{max(1.0, dur):.2f}))':x='{pan_x}':y='{pan_y}',"
+            f"scale={WIDTH}:{HEIGHT}:flags=lanczos,fps={FPS},setsar=1,format=yuv420p"
+        )
+        if sub_filter:
+            v_chain = f"{v_chain},{sub_filter}"
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-loop",
+            "1",
+            "-i",
+            str(asset_path),
+            "-i",
+            str(audio_wav),
+            "-t",
+            f"{dur:.2f}",
+            "-vf",
+            v_chain,
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            "-shortest",
+            str(out_clip),
+        ]
     else:
-        dur_val = audio_raw
-        audio_src = "unknown"
+        v_chain = f"color=c=0x121822:s={WIDTH}x{HEIGHT}:r={FPS},format=yuv420p"
+        if sub_filter:
+            v_chain = f"{v_chain},{sub_filter}"
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            v_chain,
+            "-i",
+            str(audio_wav),
+            "-t",
+            f"{dur:.2f}",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            "-shortest",
+            str(out_clip),
+        ]
 
-    dur = max(3.0, min(float(dur_val or target_dur), 16.0))
-    asset_src = str((asset or {}).get("source") or "unknown")
-    print(f"[render_video] Scene {idx + 1}: dur={dur:.2f}s, voice={audio_src}, asset={asset_src}")
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0 or not out_clip.exists() or out_clip.stat().st_size < 1000:
+        print(f"[render_video] Scene {idx} failed: {res.stderr[-300:]}")
+        return None
 
-    clip_mp4 = str(work_dir / f"scene_{idx}.mp4")
-    asset_type = str((asset or {}).get("kind") or (asset or {}).get("type") or "image").lower()
-    asset_path = str((asset or {}).get("path") or "")
-
-    if not asset_path or not os.path.exists(asset_path) or os.path.getsize(asset_path) < 500:
-        asset_path = _make_solid_image(work_dir / f"emergency_{idx}.jpg", idx)
-        asset_type = "image"
-
-    vf_parts = [
-        "scale=1080:1920:force_original_aspect_ratio=increase",
-        "crop=1080:1920",
-        "setsar=1",
-        "fps=30",
-        "format=yuv420p",
-    ]
-    if cap_esc:
-        vf_parts.append(
-            f"drawtext=text='{cap_esc}':fontcolor=white:fontsize=54:"
-            f"box=1:boxcolor=black@0.65:boxborderw=18:x=(w-text_w)/2:y=h*0.74"
-        )
-    vf = ",".join(vf_parts)
-
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-stream_loop",
-        "-1",
-        "-i",
-        asset_path,
-        "-i",
-        audio_wav,
-        "-vf",
-        vf,
-        "-t",
-        f"{dur:.2f}",
-        "-map",
-        "0:v:0",
-        "-map",
-        "1:a:0",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "fast",
-        "-crf",
-        "23",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "128k",
-        "-shortest",
-        clip_mp4,
-    ] if asset_type == "video" else [
-        "ffmpeg",
-        "-y",
-        "-loop",
-        "1",
-        "-i",
-        asset_path,
-        "-i",
-        audio_wav,
-        "-vf",
-        vf,
-        "-t",
-        f"{dur:.2f}",
-        "-map",
-        "0:v:0",
-        "-map",
-        "1:a:0",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "fast",
-        "-crf",
-        "23",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "128k",
-        "-shortest",
-        clip_mp4,
-    ]
-
-    _run_cmd(cmd, f"render scene {idx}")
-    actual_dur = probe_fn(clip_mp4, fallback=dur)
-    return clip_mp4, actual_dur
+    print(f"[render_video] Scene {idx}: dur={dur:.2f}s, voice={voice_src}, type={'video' if is_video else 'image'}")
+    return out_clip
 
 
-def _concat_clips(clips: list[str], raw_merged_mp4: str, work_dir: Path) -> None:
-    concat_txt = work_dir / "concat.txt"
-    lines = []
-    for c in clips:
-        abs_p = str(Path(c).resolve()).replace("'", "'\\''")
-        lines.append(f"file '{abs_p}'")
-    concat_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
+def _concat_clips(clips: List[Path], concat_out: Path, work_dir: Path) -> bool:
+    list_file = work_dir / "clips.txt"
+    lines = [f"file '{c.resolve()}'" for c in clips]
+    list_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    _run_cmd(
+    res = subprocess.run(
         [
             "ffmpeg",
             "-y",
@@ -339,134 +399,101 @@ def _concat_clips(clips: list[str], raw_merged_mp4: str, work_dir: Path) -> None
             "-safe",
             "0",
             "-i",
-            str(concat_txt),
+            str(list_file),
             "-c:v",
             "libx264",
             "-preset",
-            "fast",
+            "veryfast",
             "-crf",
             "23",
-            "-pix_fmt",
-            "yuv420p",
             "-c:a",
             "aac",
             "-b:a",
-            "128k",
+            "160k",
             "-movflags",
             "+faststart",
-            raw_merged_mp4,
+            str(concat_out),
         ],
-        "concat clips",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return res.returncode == 0 and concat_out.exists() and concat_out.stat().st_size > 2000
+
+
+def _parse_args(argv: List[str]) -> Tuple[Path, Path]:
+    payload_path: Optional[Path] = None
+    out_path: Optional[Path] = None
+    for arg in argv[1:]:
+        p = Path(arg)
+        if p.suffix.lower() == ".json":
+            payload_path = p
+        elif p.suffix.lower() == ".mp4":
+            out_path = p
+    return (
+        payload_path or Path("work/payload.json"),
+        out_path or Path("work/output.mp4"),
     )
 
 
 def main() -> None:
-    if len(sys.argv) < 3:
-        raise RuntimeError("Usage: python3 scripts/render_video.py <payload.json> <output.mp4>")
-
-    payload_path = Path(sys.argv[1])
-    output_mp4 = Path(sys.argv[2])
-    work_dir = output_mp4.parent if str(output_mp4.parent) not in ("", ".") else Path("work")
+    payload_path, out_path = _parse_args(sys.argv)
+    work_dir = Path("work")
     work_dir.mkdir(parents=True, exist_ok=True)
-    output_mp4.parent.mkdir(parents=True, exist_ok=True)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    if not payload_path.exists():
-        raise RuntimeError(f"Payload file not found: {payload_path}")
-
-    payload = json.loads(payload_path.read_text(encoding="utf-8"))
+    payload = _load_payload(payload_path)
     scenario = payload.get("scenario") if isinstance(payload.get("scenario"), dict) else {}
-    scenes = scenario.get("scenes") if isinstance(scenario.get("scenes"), list) else []
-    media_urls = payload.get("media_urls") if isinstance(payload.get("media_urls"), list) else []
-    mode = str(scenario.get("mode") or payload.get("mode") or "cinema_story").strip()
-    ambience_prompt = str(scenario.get("ambience_prompt") or "").strip() or None
-    fallback_title = str(scenario.get("title") or payload.get("source_input") or "Склад Мужика").strip()
+    scenes = _extract_scenes(payload)
+    assets = _fetch_assets(payload, scenes, work_dir)
+    font_path = _find_font()
 
-    print(f"[render_video] Mode={mode}, scenes={len(scenes)}, media_urls={len(media_urls)}")
-
-    if not scenes:
-        scenes = [
-            {"scene_number": i + 1, "duration_sec": 7, "caption": fallback_title[:35], "voiceover": fallback_title}
-            for i in range(7)
-        ]
-
-    try:
-        from voice_and_subs import make_scene_audio as vs_make_audio
-    except Exception:
-        vs_make_audio = _make_scene_audio_fallback
-
-    try:
-        from voice_and_subs import wrap_caption as vs_wrap
-    except Exception:
-        vs_wrap = _wrap_caption_fallback
-
-    try:
-        from voice_and_subs import escape_drawtext as vs_escape
-    except Exception:
-        vs_escape = _escape_drawtext_fallback
-
-    try:
-        from voice_and_subs import probe_duration as vs_probe
-    except Exception:
-        vs_probe = _probe_duration_fallback
-
-    assets = _normalize_assets(scenes, media_urls, work_dir, mode=mode)
-    clips = []
-    total_dur = 0.0
-
-    for idx, sc in enumerate(scenes):
-        asset = assets[idx % len(assets)] if assets else {"kind": "image", "type": "image", "path": ""}
-        clip_path, clip_dur = _render_scene_clip(
-            scene=sc,
-            idx=idx,
-            asset=asset,
-            work_dir=work_dir,
-            fallback_title=fallback_title,
-            mode=mode,
-            make_audio_fn=vs_make_audio,
-            wrap_fn=vs_wrap,
-            escape_fn=vs_escape,
-            probe_fn=vs_probe,
-        )
-        clips.append(clip_path)
-        total_dur += clip_dur
+    clips: List[Path] = []
+    for idx, sc in enumerate(scenes, start=1):
+        asset = assets[idx - 1] if idx - 1 < len(assets) else {}
+        clip = _render_single_scene(idx, sc, asset, payload, work_dir, font_path)
+        if clip is not None:
+            clips.append(clip)
 
     if not clips:
-        raise RuntimeError("No scene clips were rendered")
+        raise RuntimeError("No scene clips were rendered.")
 
-    merged_mp4 = work_dir / "merged_raw.mp4"
-    _concat_clips(clips, str(merged_mp4), work_dir)
+    raw_merged = work_dir / "merged_raw.mp4"
+    if not _concat_clips(clips, raw_merged, work_dir):
+        raise RuntimeError("Failed to concatenate scene clips.")
 
-    final_candidate = merged_mp4
-    try:
-        from audio_mixer import mix_background_ambience
+    mode = str(
+        payload.get("mode")
+        or payload.get("content_mode")
+        or scenario.get("mode")
+        or "cinema_story"
+    ).strip()
+    ambience_prompt = (
+        scenario.get("ambience_prompt")
+        or scenario.get("sfx_prompt")
+        or payload.get("ambience_prompt")
+    )
+    enable_sfx = str(os.getenv("ENABLE_SFX", "1")).strip().lower() not in {"0", "false", "no"}
 
-        mixed = mix_background_ambience(
-            merged_mp4,
-            output_mp4,
-            work_dir,
-            mode=mode,
-            ambience_prompt=ambience_prompt,
-            enable_sfx=True,
-        )
-        if mixed and Path(mixed).exists() and Path(mixed).stat().st_size >= 1024:
-            final_candidate = Path(mixed)
-    except Exception as exc:
-        print(f"[render_video] mix_background_ambience skipped: {exc}")
+    mix_background_ambience(
+        video_in=raw_merged,
+        video_out=out_path,
+        work_dir=work_dir,
+        mode=mode,
+        ambience_prompt=ambience_prompt,
+        enable_sfx=enable_sfx,
+    )
 
-    if final_candidate.resolve() != output_mp4.resolve():
-        if final_candidate.exists():
-            os.replace(str(final_candidate), str(output_mp4))
+    if not out_path.exists() or out_path.stat().st_size < 2000:
+        shutil.copy2(raw_merged, out_path)
 
-    if not output_mp4.exists() or output_mp4.stat().st_size < 1024:
-        raise RuntimeError(f"Final output MP4 is missing or empty: {output_mp4}")
+    final_mirror = Path("output/final_9x16.mp4")
+    final_mirror.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.resolve() != final_mirror.resolve():
+        shutil.copy2(out_path, final_mirror)
 
-    mirror_mp4 = Path("output/final_9x16.mp4")
-    mirror_mp4.parent.mkdir(parents=True, exist_ok=True)
-    if mirror_mp4.resolve() != output_mp4.resolve():
-        shutil.copy2(str(output_mp4), str(mirror_mp4))
-
-    final_dur = _probe_duration_fallback(str(output_mp4), fallback=total_dur)
-    print(f"[render_video] Done: {output_mp4.resolve()} ({final_dur:.1f}s)")
+    total_dur = probe_duration(str(out_path), fallback=0.0)
+    print(f"[render_video] Done: {out_path.resolve()} ({total_dur:.1f}s)")
 
 
 if __name__ == "__main__":
