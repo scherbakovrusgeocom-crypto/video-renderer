@@ -10,7 +10,8 @@ import urllib.request
 from typing import Optional, Tuple
 
 RANVIK_BASE_URL = os.getenv("RANVIK_BASE_URL", "https://api.ranvik.ru/v1").rstrip("/")
-DEFAULT_RANVIK_TTS_MODEL = "eleven_multilingual_v2"
+DEFAULT_RANVIK_TTS_MODEL = "fish-audio-s2-1-pro"
+DEFAULT_FISH_VOICE = "b347db033a6549378b48d00acb0d06cd"
 
 
 def _get_ranvik_key() -> str:
@@ -23,6 +24,13 @@ def _get_ranvik_key() -> str:
 
 def _get_ranvik_tts_model() -> str:
     return (os.getenv("RANVIK_TTS_MODEL") or DEFAULT_RANVIK_TTS_MODEL).strip()
+
+
+def _get_fish_voice() -> str:
+    val = (os.getenv("RANVIK_TTS_VOICE") or DEFAULT_FISH_VOICE).strip()
+    if not val or val.lower() == "auto":
+        return DEFAULT_FISH_VOICE
+    return val
 
 
 def sanitize_caption_glyphs(text: str) -> str:
@@ -170,6 +178,23 @@ def _normalize_rate(rate_str: str) -> str:
     return s
 
 
+def _speed_for_scene(mode: str = "cinema_story", role: str = "") -> float:
+    env_speed = os.getenv("RANVIK_TTS_SPEED", "").strip()
+    if env_speed:
+        try:
+            val = float(env_speed)
+            return max(0.5, min(2.0, round(val, 2)))
+        except ValueError:
+            pass
+    m = str(mode or "").strip().lower()
+    r = str(role or "").strip().lower()
+    if m in {"promo", "promo_link", "commercial", "ad"}:
+        return 1.08 if r in {"cta", "outro", "hook"} else 1.05
+    if r in {"reflection", "atmosphere", "outro"}:
+        return 0.96
+    return 1.0
+
+
 def choose_voice_and_rate(
     mode: str = "cinema_story",
     role: str = "",
@@ -239,14 +264,20 @@ def _save_ranvik_audio_bytes(raw: bytes, out_mp3: str) -> bool:
     return False
 
 
-def _synth_ranvik_tts(text: str, out_mp3: str) -> bool:
+def _synth_ranvik_tts(text: str, out_mp3: str, mode: str = "cinema_story", role: str = "") -> bool:
     api_key = _get_ranvik_key()
     use_ranvik_tts = os.environ.get("USE_RANVIK_TTS", "1").strip().lower() not in {"0", "false", "no"}
     model_name = _get_ranvik_tts_model()
     if not api_key or not use_ranvik_tts or not model_name:
         return False
 
-    voice_setting = (os.getenv("RANVIK_TTS_VOICE") or "alloy").strip()
+    trimmed_text = str(text or "")[:3000]
+    voice_id = _get_fish_voice()
+    speed_val = _speed_for_scene(mode=mode, role=role)
+    out_fmt = (os.getenv("RANVIK_TTS_FORMAT") or "MP3").strip().upper()
+    if out_fmt not in {"MP3", "WAV"}:
+        out_fmt = "MP3"
+
     url = f"{RANVIK_BASE_URL}/audio/speech"
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -254,41 +285,33 @@ def _synth_ranvik_tts(text: str, out_mp3: str) -> bool:
         "User-Agent": "Mozilla/5.0",
     }
 
-    payloads = [
-        {
-            "model": model_name,
-            "input": text,
-            "voice": voice_setting,
-            "response_format": "mp3",
+    payload = {
+        "model": model_name,
+        "outputFormat": out_fmt,
+        "deliveryMethod": "sync",
+        "speech": {
+            "text": trimmed_text,
+            "voice": voice_id,
+            "speed": speed_val,
         },
-        {
-            "model": model_name,
-            "text": text,
-            "voice": voice_setting,
-            "output_format": "mp3",
-        },
-    ]
+    }
 
-    for body in payloads:
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(body).encode("utf-8"),
-            method="POST",
-            headers=headers,
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                raw = resp.read()
-            if _save_ranvik_audio_bytes(raw, out_mp3):
-                return True
-        except urllib.error.HTTPError as exc:
-            err_msg = exc.read().decode("utf-8", errors="ignore")[:240]
-            print(f"[voice_and_subs] Ranvik TTS ({model_name}) HTTP {exc.code}: {err_msg}")
-            if exc.code in (401, 403, 502, 503, 504):
-                break
-        except Exception as exc:
-            print(f"[voice_and_subs] Ranvik TTS ({model_name}) failed: {exc}")
-            break
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers=headers,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            raw = resp.read()
+        if _save_ranvik_audio_bytes(raw, out_mp3):
+            return True
+    except urllib.error.HTTPError as exc:
+        err_msg = exc.read().decode("utf-8", errors="ignore")[:240]
+        print(f"[voice_and_subs] Ranvik TTS ({model_name}) HTTP {exc.code}: {err_msg}")
+    except Exception as exc:
+        print(f"[voice_and_subs] Ranvik TTS ({model_name}) failed: {exc}")
 
     return False
 
@@ -383,7 +406,7 @@ def make_scene_audio(
     spoken = clean_speech_text(text) or "Смотрите подробности"
     mp3_path = out_wav + ".mp3"
 
-    if _synth_ranvik_tts(spoken, mp3_path):
+    if _synth_ranvik_tts(spoken, mp3_path, mode=mode, role=role):
         speech_dur = probe_duration(mp3_path, fallback=min_dur_sec)
         target_dur = max(float(min_dur_sec), round(speech_dur + 0.4, 2))
         if _normalize_audio_to_wav(mp3_path, out_wav, target_dur):
