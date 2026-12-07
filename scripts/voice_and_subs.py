@@ -1,10 +1,24 @@
 import asyncio
 import concurrent.futures
+import json
 import os
 import re
 import subprocess
 import unicodedata
+import urllib.error
+import urllib.request
 from typing import Optional, Tuple
+
+RANVIK_BASE_URL = os.getenv("RANVIK_BASE_URL", "https://api.ranvik.ru/v1").rstrip("/")
+RANVIK_TTS_MODEL = os.getenv("RANVIK_TTS_MODEL", "xai-tts-runware").strip()
+
+
+def _get_ranvik_key() -> str:
+    return (
+        os.getenv("RANVIK_API_KEY")
+        or os.getenv("OPENAI_API_KEY")
+        or ""
+    ).strip()
 
 
 def sanitize_caption_glyphs(text: str) -> str:
@@ -49,7 +63,7 @@ def clean_speech_text(text: str) -> str:
     s = re.sub(r"```(?:json|text)?|```", " ", s, flags=re.I)
     s = re.sub(r"[{}\[\]`]", " ", s)
     s = re.sub(
-        r"\b(?:scene_number|scene|visual_prompt|voiceover|caption|title|mode|role|cta)\s*:\s*",
+        r"\b(?:scene_number|scene|visual_prompt|voiceover|caption|title|mode|role|cta|duration_sec)\s*:\s*",
         " ",
         s,
         flags=re.I,
@@ -57,7 +71,7 @@ def clean_speech_text(text: str) -> str:
     return sanitize_caption_glyphs(s)
 
 
-def wrap_caption(text: str, max_chars: int = 24, max_lines: int = 2) -> str:
+def wrap_caption(text: str, max_chars: int = 22, max_lines: int = 2) -> str:
     words = clean_speech_text(text).split()
     if not words:
         return ""
@@ -158,10 +172,101 @@ def choose_voice_and_rate(
         return "ru-RU-DmitryNeural", "+6%"
 
     if r in {"climax", "twist", "hook"} or scene_index == 1:
-        return "ru-RU-DmitryNeural", "-1%"
+        return "ru-RU-DmitryNeural", "+1%"
     if r in {"reflection", "atmosphere", "outro"}:
-        return "ru-RU-SvetlanaNeural", "-3%"
-    return "ru-RU-DmitryNeural", "-2%"
+        return "ru-RU-SvetlanaNeural", "-2%"
+    return "ru-RU-DmitryNeural", "0%"
+
+
+def _extract_audio_url_from_json(raw_bytes: bytes) -> str:
+    try:
+        data = json.loads(raw_bytes.decode("utf-8", errors="ignore"))
+    except Exception:
+        return ""
+    if isinstance(data, dict):
+        for key in ("url", "audio_url", "output_url", "file_url"):
+            val = data.get(key)
+            if isinstance(val, str) and val.startswith("http"):
+                return val
+        for container_key in ("data", "results", "outputs", "audio"):
+            item = data.get(container_key)
+            if isinstance(item, list) and item and isinstance(item[0], dict):
+                for key in ("url", "audio_url", "output_url"):
+                    val = item[0].get(key)
+                    if isinstance(val, str) and val.startswith("http"):
+                        return val
+            elif isinstance(item, dict):
+                for key in ("url", "audio_url", "output_url"):
+                    val = item.get(key)
+                    if isinstance(val, str) and val.startswith("http"):
+                        return val
+    return ""
+
+
+def _synth_ranvik_tts(text: str, out_mp3: str) -> bool:
+    api_key = _get_ranvik_key()
+    use_ranvik_tts = os.environ.get("USE_RANVIK_TTS", "1").strip().lower() not in {"0", "false", "no"}
+    if not api_key or not use_ranvik_tts:
+        return False
+
+    voice_setting = os.environ.get("RANVIK_TTS_VOICE", "auto").strip() or "auto"
+    lang_setting = os.environ.get("RANVIK_TTS_LANG", "ru").strip() or "ru"
+
+    payload = {
+        "model": RANVIK_TTS_MODEL,
+        "numberResults": 1,
+        "outputType": "URL",
+        "outputFormat": "MP3",
+        "speech": {
+            "text": text,
+            "voice": voice_setting,
+            "language": lang_setting,
+        },
+        "audioSettings": {
+            "bitrate": 128,
+            "sampleRate": 44100,
+            "channels": 1,
+        },
+    }
+
+    url = f"{RANVIK_BASE_URL}/audio/speech"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            raw = resp.read()
+        if not raw or len(raw) < 200:
+            return False
+
+        audio_url = _extract_audio_url_from_json(raw)
+        if audio_url:
+            dl_req = urllib.request.Request(audio_url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(dl_req, timeout=60) as dl_resp:
+                audio_bytes = dl_resp.read()
+            if audio_bytes and len(audio_bytes) > 400:
+                with open(out_mp3, "wb") as f:
+                    f.write(audio_bytes)
+                return True
+            return False
+
+        if raw.lstrip()[:1] not in (b"{", b"["):
+            with open(out_mp3, "wb") as f:
+                f.write(raw)
+            return os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 400
+    except urllib.error.HTTPError as exc:
+        err_msg = exc.read().decode("utf-8", errors="ignore")[:240]
+        print(f"[voice_and_subs] Ranvik TTS HTTP {exc.code}: {err_msg}")
+    except Exception as exc:
+        print(f"[voice_and_subs] Ranvik TTS failed: {exc}")
+    return False
 
 
 async def _synth_edge(text: str, out_mp3: str, voice: str, rate: str):
@@ -201,15 +306,15 @@ def _synth_gtts(text: str, out_mp3: str, lang: str = "ru") -> bool:
         return False
 
 
-def _normalize_mp3_to_wav(mp3_path: str, out_wav: str, target_dur: float) -> bool:
+def _normalize_audio_to_wav(src_audio: str, out_wav: str, target_dur: float) -> bool:
     res = subprocess.run(
         [
             "ffmpeg",
             "-y",
             "-i",
-            mp3_path,
+            src_audio,
             "-af",
-            f"apad=whole_dur={target_dur:.2f},aresample=44100",
+            f"loudnorm=I=-16:TP=-1.5:LRA=11,apad=whole_dur={target_dur:.2f},aresample=44100",
             "-ac",
             "2",
             "-t",
@@ -220,6 +325,25 @@ def _normalize_mp3_to_wav(mp3_path: str, out_wav: str, target_dur: float) -> boo
         stderr=subprocess.PIPE,
         text=True,
     )
+    if res.returncode != 0 or not os.path.exists(out_wav) or os.path.getsize(out_wav) <= 500:
+        res = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                src_audio,
+                "-af",
+                f"apad=whole_dur={target_dur:.2f},aresample=44100",
+                "-ac",
+                "2",
+                "-t",
+                f"{target_dur:.2f}",
+                out_wav,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
     return res.returncode == 0 and os.path.exists(out_wav) and os.path.getsize(out_wav) > 500
 
 
@@ -234,8 +358,14 @@ def make_scene_audio(
 ) -> Tuple[float, str]:
     spoken = clean_speech_text(text) or "Смотрите подробности"
     mp3_path = out_wav + ".mp3"
-    auto_voice, rate = choose_voice_and_rate(mode=mode, role=role, scene_index=scene_index)
 
+    if _synth_ranvik_tts(spoken, mp3_path):
+        speech_dur = probe_duration(mp3_path, fallback=min_dur_sec)
+        target_dur = max(float(min_dur_sec), round(speech_dur + 0.4, 2))
+        if _normalize_audio_to_wav(mp3_path, out_wav, target_dur):
+            return target_dur, f"ranvik_tts:{RANVIK_TTS_MODEL}"
+
+    auto_voice, rate = choose_voice_and_rate(mode=mode, role=role, scene_index=scene_index)
     candidates = []
     if preferred_voice:
         candidates.append(preferred_voice)
@@ -248,16 +378,16 @@ def make_scene_audio(
             _run_coro_sync(_synth_edge(spoken, mp3_path, voice=voice, rate=rate))
             if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 400:
                 speech_dur = probe_duration(mp3_path, fallback=min_dur_sec)
-                target_dur = max(float(min_dur_sec), round(speech_dur + 0.45, 2))
-                if _normalize_mp3_to_wav(mp3_path, out_wav, target_dur):
+                target_dur = max(float(min_dur_sec), round(speech_dur + 0.4, 2))
+                if _normalize_audio_to_wav(mp3_path, out_wav, target_dur):
                     return target_dur, f"edge_tts:{voice}"
         except Exception as exc:
             print(f"[voice_and_subs] edge-tts ({voice}) failed: {exc}")
 
     if _synth_gtts(spoken, mp3_path, lang="ru"):
         speech_dur = probe_duration(mp3_path, fallback=min_dur_sec)
-        target_dur = max(float(min_dur_sec), round(speech_dur + 0.45, 2))
-        if _normalize_mp3_to_wav(mp3_path, out_wav, target_dur):
+        target_dur = max(float(min_dur_sec), round(speech_dur + 0.4, 2))
+        if _normalize_audio_to_wav(mp3_path, out_wav, target_dur):
             return target_dur, "gtts_fallback"
 
     fallback_dur = max(3.5, float(min_dur_sec))
