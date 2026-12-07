@@ -4,7 +4,7 @@ import subprocess
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Optional, Union
+from typing import Optional
 
 RANVIK_BASE_URL = os.getenv("RANVIK_BASE_URL", "https://api.ranvik.ru/v1").rstrip("/")
 SFX_MODEL = os.getenv("RANVIK_SFX_MODEL", "elevenlabs-sound-effects-v3").strip()
@@ -22,7 +22,7 @@ def _get_api_key() -> str:
     ).strip()
 
 
-def _probe_duration(path: Path, fallback: float = 48.0) -> float:
+def _probe_duration(path: Path, fallback: float = 10.0) -> float:
     try:
         res = subprocess.run(
             [
@@ -49,6 +49,31 @@ def _probe_duration(path: Path, fallback: float = 48.0) -> float:
     return float(fallback)
 
 
+def _has_audio_stream(video_path: Path) -> bool:
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "csv=p=0",
+                str(video_path),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+        )
+        return res.returncode == 0 and "audio" in (res.stdout or "")
+    except Exception:
+        return False
+
+
 def _save_audio_response_bytes(raw: bytes, out_path: Path) -> bool:
     if not raw or len(raw) < 256:
         return False
@@ -60,9 +85,13 @@ def _save_audio_response_bytes(raw: bytes, out_path: Path) -> bool:
             if isinstance(payload, dict):
                 url = (
                     payload.get("url")
-                    or (payload.get("data") or [{}])[0].get("url")
-                    if isinstance(payload.get("data"), list) and payload.get("data")
-                    else None
+                    or payload.get("audio_url")
+                    or payload.get("output_url")
+                    or (
+                        (payload.get("data") or [{}])[0].get("url")
+                        if isinstance(payload.get("data"), list) and payload.get("data")
+                        else None
+                    )
                 )
             if url:
                 req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -82,7 +111,7 @@ def _save_audio_response_bytes(raw: bytes, out_path: Path) -> bool:
 def generate_sfx_elevenlabs(
     prompt: str,
     out_audio_path: Path,
-    duration_sec: float = 12.0,
+    duration_sec: float = 10.0,
     loop: bool = True,
     prompt_influence: float = 0.3,
 ) -> bool:
@@ -93,29 +122,6 @@ def generate_sfx_elevenlabs(
 
     clamped_dur = max(0.5, min(30.0, round(float(duration_sec), 2)))
     clamped_inf = max(0.0, min(1.0, float(prompt_influence)))
-
-    try:
-        from openai import OpenAI  # type: ignore
-
-        client = OpenAI(api_key=api_key, base_url=RANVIK_BASE_URL)
-        resp = client.audio.speech.create(
-            model=SFX_MODEL,
-            text=clean_prompt,
-            duration_seconds=clamped_dur,
-            loop=bool(loop),
-            prompt_influence=clamped_inf,
-        )
-        if hasattr(resp, "read"):
-            raw = resp.read()
-        elif hasattr(resp, "content"):
-            raw = resp.content
-        else:
-            raw = bytes(resp)
-
-        if _save_audio_response_bytes(raw, out_audio_path):
-            return True
-    except Exception as exc:
-        print(f"[audio_mixer] OpenAI SDK SFX call fallback to HTTP: {exc}")
 
     url = f"{RANVIK_BASE_URL}/audio/speech"
     body = json.dumps(
@@ -139,7 +145,7 @@ def generate_sfx_elevenlabs(
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=90) as resp:
+        with urllib.request.urlopen(req, timeout=60) as resp:
             raw = resp.read()
         return _save_audio_response_bytes(raw, out_audio_path)
     except urllib.error.HTTPError as exc:
@@ -159,7 +165,7 @@ def _build_looped_ambience_wav(
 ) -> bool:
     fade_out_start = max(0.5, float(target_dur) - 1.2)
     af = (
-        f"aresample=44100,volume={volume:.3f},"
+        f"aresample=44100,highpass=f=60,lowpass=f=9000,volume={volume:.3f},"
         f"afade=t=in:st=0:d=0.6,afade=t=out:st={fade_out_start:.2f}:d=1.2"
     )
     res = subprocess.run(
@@ -185,13 +191,14 @@ def _build_looped_ambience_wav(
     return res.returncode == 0 and out_wav.exists() and out_wav.stat().st_size > 500
 
 
-def _build_soft_synth_bed(out_wav: Path, target_dur: float, promo: bool) -> bool:
+def _build_soft_noise_bed(out_wav: Path, target_dur: float, promo: bool) -> bool:
     fade_out_start = max(0.5, float(target_dur) - 1.2)
-    if promo:
-        expr = "0.008*sin(2*PI*110*t)+0.005*sin(2*PI*165*t)"
-    else:
-        expr = "0.015*sin(2*PI*82.4*t)+0.010*sin(2*PI*123.5*t)+0.006*sin(2*PI*164.8*t)"
-
+    cutoff = 420 if promo else 680
+    amp = 0.012 if promo else 0.024
+    af = (
+        f"lowpass=f={cutoff},highpass=f=70,volume={amp},"
+        f"afade=t=in:st=0:d=0.8,afade=t=out:st={fade_out_start:.2f}:d=1.2"
+    )
     res = subprocess.run(
         [
             "ffmpeg",
@@ -199,11 +206,11 @@ def _build_soft_synth_bed(out_wav: Path, target_dur: float, promo: bool) -> bool
             "-f",
             "lavfi",
             "-i",
-            f"aevalsrc='{expr}':s=44100:c=stereo",
+            "anoisesrc=color=brown:r=44100:c=stereo",
             "-t",
             f"{target_dur:.2f}",
             "-af",
-            f"afade=t=in:st=0:d=0.8,afade=t=out:st={fade_out_start:.2f}:d=1.2",
+            af,
             str(out_wav),
         ],
         stdout=subprocess.PIPE,
@@ -214,53 +221,25 @@ def _build_soft_synth_bed(out_wav: Path, target_dur: float, promo: bool) -> bool
 
 
 def mix_background_ambience(
-    video_in: Union[Path, str],
-    video_out: Union[Path, str],
-    work_dir_or_dur: Union[Path, str, float],
-    work_dir_or_mode: Union[Path, str, None] = None,
+    video_in: Path,
+    video_out: Path,
+    work_dir: Path,
     mode: str = "cinema_story",
     ambience_prompt: Optional[str] = None,
     enable_sfx: bool = True,
 ) -> Path:
-    """
-    Поддерживает оба варианта вызова:
-    1) mix_background_ambience(video_in, video_out, work_dir, mode=..., ambience_prompt=..., enable_sfx=...)
-    2) mix_background_ambience(video_in, video_out, duration_sec, work_dir, mode=..., ambience_prompt=..., enable_sfx=...)
-    """
-    src_path = Path(video_in)
-    dst_path = Path(video_out)
-
-    if isinstance(work_dir_or_dur, (int, float)):
-        total_dur = max(2.0, float(work_dir_or_dur))
-        work_dir = Path(work_dir_or_mode) if work_dir_or_mode is not None else dst_path.parent
-    else:
-        work_dir = Path(work_dir_or_dur)
-        total_dur = _probe_duration(src_path, fallback=48.0)
-        if isinstance(work_dir_or_mode, str) and work_dir_or_mode:
-            mode = work_dir_or_mode
-
+    work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
-
-    if os.getenv("DISABLE_AUDIO_MIX", "").strip().lower() in ("1", "true", "yes"):
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", str(src_path), "-c", "copy", str(dst_path)],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        return dst_path
-
     promo = _is_promo_mode(mode)
-    if promo and not ambience_prompt:
-        use_sfx = False
-    else:
-        use_sfx = bool(enable_sfx)
+    total_dur = _probe_duration(video_in, fallback=48.0)
+
+    has_voice = _has_audio_stream(video_in)
+    use_sfx = bool(enable_sfx) and (not promo or bool((ambience_prompt or "").strip()))
 
     default_prompt = (
-        "subtle warm modern studio ambient texture, soft low pulse, clean background"
+        "clean subtle studio warmth and light motion texture, unobtrusive background"
         if promo
-        else "cinematic atmospheric ambience, gentle wind and subtle nature texture, calm emotional mood"
+        else "cinematic atmospheric soundscape, gentle wind and natural depth, calm tension"
     )
     sfx_prompt = (str(ambience_prompt or "").strip()) or default_prompt
 
@@ -269,7 +248,7 @@ def mix_background_ambience(
 
     if use_sfx:
         raw_sfx = work_dir / "raw_sfx_elevenlabs.bin"
-        gen_dur = min(20.0, max(5.0, round(min(total_dur, 20.0), 1)))
+        gen_dur = min(12.0, max(4.0, round(min(total_dur, 12.0), 1)))
         ok = generate_sfx_elevenlabs(
             prompt=sfx_prompt,
             out_audio_path=raw_sfx,
@@ -278,62 +257,89 @@ def mix_background_ambience(
             prompt_influence=0.35 if not promo else 0.25,
         )
         if ok:
-            vol = 0.08 if promo else 0.16
+            vol = 0.14 if promo else 0.28
             built_amb = _build_looped_ambience_wav(raw_sfx, amb_wav, total_dur, volume=vol)
 
     if not built_amb:
-        built_amb = _build_soft_synth_bed(amb_wav, total_dur, promo=promo)
+        built_amb = _build_soft_noise_bed(amb_wav, total_dur, promo=promo)
 
     if not built_amb or not amb_wav.exists():
         subprocess.run(
-            ["ffmpeg", "-y", "-i", str(src_path), "-c", "copy", str(dst_path)],
+            ["ffmpeg", "-y", "-i", str(video_in), "-c", "copy", str(video_out)],
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        return dst_path
+        return video_out
 
-    filter_complex = (
-        "[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[voice];"
-        "[1:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[bg];"
-        "[voice][bg]amix=inputs=2:duration=first:weights=1.0 0.85:dropout_transition=2[aout]"
-    )
+    if has_voice:
+        filter_complex = (
+            "[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,asplit=2[voice_main][voice_sc];"
+            "[1:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[bg_raw];"
+            "[bg_raw][voice_sc]sidechaincompress=threshold=0.04:ratio=4:attack=30:release=250:makeup=1[bg_ducked];"
+            "[voice_main][bg_ducked]amix=inputs=2:duration=first:weights=1.0 0.9:dropout_transition=2[aout]"
+        )
+        res = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(video_in),
+                "-i",
+                str(amb_wav),
+                "-filter_complex",
+                filter_complex,
+                "-map",
+                "0:v:0",
+                "-map",
+                "[aout]",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "160k",
+                "-shortest",
+                str(video_out),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    else:
+        res = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(video_in),
+                "-i",
+                str(amb_wav),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "160k",
+                "-shortest",
+                str(video_out),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
 
-    res = subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(src_path),
-            "-i",
-            str(amb_wav),
-            "-filter_complex",
-            filter_complex,
-            "-map",
-            "0:v:0",
-            "-map",
-            "[aout]",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "160k",
-            "-shortest",
-            str(dst_path),
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-    if res.returncode != 0 or not dst_path.exists() or dst_path.stat().st_size < 1024:
-        print(f"[audio_mixer] amix fallback (copy original): {res.stderr[-300:]}")
+    if res.returncode != 0 or not video_out.exists():
+        print(f"[audio_mixer] mix fallback (copy original): {res.stderr[-300:]}")
         subprocess.run(
-            ["ffmpeg", "-y", "-i", str(src_path), "-c", "copy", str(dst_path)],
+            ["ffmpeg", "-y", "-i", str(video_in), "-c", "copy", str(video_out)],
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
 
-    return dst_path
+    return video_out
