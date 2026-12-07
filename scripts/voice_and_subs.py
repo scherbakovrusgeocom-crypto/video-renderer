@@ -10,7 +10,7 @@ import urllib.request
 from typing import Optional, Tuple
 
 RANVIK_BASE_URL = os.getenv("RANVIK_BASE_URL", "https://api.ranvik.ru/v1").rstrip("/")
-RANVIK_TTS_MODEL = os.getenv("RANVIK_TTS_MODEL", "xai-tts-runware").strip()
+DEFAULT_RANVIK_TTS_MODEL = "eleven_multilingual_v2"
 
 
 def _get_ranvik_key() -> str:
@@ -19,6 +19,10 @@ def _get_ranvik_key() -> str:
         or os.getenv("OPENAI_API_KEY")
         or ""
     ).strip()
+
+
+def _get_ranvik_tts_model() -> str:
+    return (os.getenv("RANVIK_TTS_MODEL") or DEFAULT_RANVIK_TTS_MODEL).strip()
 
 
 def sanitize_caption_glyphs(text: str) -> str:
@@ -157,6 +161,15 @@ def probe_duration(path: str, fallback: float = 6.0) -> float:
     return float(fallback)
 
 
+def _normalize_rate(rate_str: str) -> str:
+    s = str(rate_str or "+0%").strip()
+    if not s.endswith("%"):
+        s = f"{s}%"
+    if not s.startswith(("+", "-")):
+        s = f"+{s}"
+    return s
+
+
 def choose_voice_and_rate(
     mode: str = "cinema_story",
     role: str = "",
@@ -175,7 +188,7 @@ def choose_voice_and_rate(
         return "ru-RU-DmitryNeural", "+1%"
     if r in {"reflection", "atmosphere", "outro"}:
         return "ru-RU-SvetlanaNeural", "-2%"
-    return "ru-RU-DmitryNeural", "0%"
+    return "ru-RU-DmitryNeural", "+0%"
 
 
 def _extract_audio_url_from_json(raw_bytes: bytes) -> str:
@@ -203,76 +216,87 @@ def _extract_audio_url_from_json(raw_bytes: bytes) -> str:
     return ""
 
 
+def _save_ranvik_audio_bytes(raw: bytes, out_mp3: str) -> bool:
+    if not raw or len(raw) < 200:
+        return False
+
+    audio_url = _extract_audio_url_from_json(raw)
+    if audio_url:
+        dl_req = urllib.request.Request(audio_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(dl_req, timeout=60) as dl_resp:
+            audio_bytes = dl_resp.read()
+        if audio_bytes and len(audio_bytes) > 400:
+            with open(out_mp3, "wb") as f:
+                f.write(audio_bytes)
+            return True
+        return False
+
+    if raw.lstrip()[:1] not in (b"{", b"["):
+        with open(out_mp3, "wb") as f:
+            f.write(raw)
+        return os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 400
+
+    return False
+
+
 def _synth_ranvik_tts(text: str, out_mp3: str) -> bool:
     api_key = _get_ranvik_key()
     use_ranvik_tts = os.environ.get("USE_RANVIK_TTS", "1").strip().lower() not in {"0", "false", "no"}
-    if not api_key or not use_ranvik_tts:
+    model_name = _get_ranvik_tts_model()
+    if not api_key or not use_ranvik_tts or not model_name:
         return False
 
-    voice_setting = os.environ.get("RANVIK_TTS_VOICE", "auto").strip() or "auto"
-    lang_setting = os.environ.get("RANVIK_TTS_LANG", "ru").strip() or "ru"
-
-    payload = {
-        "model": RANVIK_TTS_MODEL,
-        "numberResults": 1,
-        "outputType": "URL",
-        "outputFormat": "MP3",
-        "speech": {
-            "text": text,
-            "voice": voice_setting,
-            "language": lang_setting,
-        },
-        "audioSettings": {
-            "bitrate": 128,
-            "sampleRate": 44100,
-            "channels": 1,
-        },
+    voice_setting = (os.getenv("RANVIK_TTS_VOICE") or "alloy").strip()
+    url = f"{RANVIK_BASE_URL}/audio/speech"
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0",
     }
 
-    url = f"{RANVIK_BASE_URL}/audio/speech"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0",
+    payloads = [
+        {
+            "model": model_name,
+            "input": text,
+            "voice": voice_setting,
+            "response_format": "mp3",
         },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            raw = resp.read()
-        if not raw or len(raw) < 200:
-            return False
+        {
+            "model": model_name,
+            "text": text,
+            "voice": voice_setting,
+            "output_format": "mp3",
+        },
+    ]
 
-        audio_url = _extract_audio_url_from_json(raw)
-        if audio_url:
-            dl_req = urllib.request.Request(audio_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(dl_req, timeout=60) as dl_resp:
-                audio_bytes = dl_resp.read()
-            if audio_bytes and len(audio_bytes) > 400:
-                with open(out_mp3, "wb") as f:
-                    f.write(audio_bytes)
+    for body in payloads:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            method="POST",
+            headers=headers,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                raw = resp.read()
+            if _save_ranvik_audio_bytes(raw, out_mp3):
                 return True
-            return False
+        except urllib.error.HTTPError as exc:
+            err_msg = exc.read().decode("utf-8", errors="ignore")[:240]
+            print(f"[voice_and_subs] Ranvik TTS ({model_name}) HTTP {exc.code}: {err_msg}")
+            if exc.code in (401, 403, 502, 503, 504):
+                break
+        except Exception as exc:
+            print(f"[voice_and_subs] Ranvik TTS ({model_name}) failed: {exc}")
+            break
 
-        if raw.lstrip()[:1] not in (b"{", b"["):
-            with open(out_mp3, "wb") as f:
-                f.write(raw)
-            return os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 400
-    except urllib.error.HTTPError as exc:
-        err_msg = exc.read().decode("utf-8", errors="ignore")[:240]
-        print(f"[voice_and_subs] Ranvik TTS HTTP {exc.code}: {err_msg}")
-    except Exception as exc:
-        print(f"[voice_and_subs] Ranvik TTS failed: {exc}")
     return False
 
 
 async def _synth_edge(text: str, out_mp3: str, voice: str, rate: str):
     import edge_tts
 
-    comm = edge_tts.Communicate(text=text, voice=voice, rate=rate)
+    comm = edge_tts.Communicate(text=text, voice=voice, rate=_normalize_rate(rate))
     await comm.save(out_mp3)
 
 
@@ -363,26 +387,28 @@ def make_scene_audio(
         speech_dur = probe_duration(mp3_path, fallback=min_dur_sec)
         target_dur = max(float(min_dur_sec), round(speech_dur + 0.4, 2))
         if _normalize_audio_to_wav(mp3_path, out_wav, target_dur):
-            return target_dur, f"ranvik_tts:{RANVIK_TTS_MODEL}"
+            return target_dur, f"ranvik_tts:{_get_ranvik_tts_model()}"
 
-    auto_voice, rate = choose_voice_and_rate(mode=mode, role=role, scene_index=scene_index)
-    candidates = []
-    if preferred_voice:
-        candidates.append(preferred_voice)
-    for v in (auto_voice, "ru-RU-DmitryNeural", "ru-RU-SvetlanaNeural"):
-        if v not in candidates:
-            candidates.append(v)
+    use_edge = os.environ.get("USE_EDGE_TTS", "1").strip().lower() not in {"0", "false", "no"}
+    if use_edge:
+        auto_voice, rate = choose_voice_and_rate(mode=mode, role=role, scene_index=scene_index)
+        candidates = []
+        if preferred_voice:
+            candidates.append(preferred_voice)
+        for v in (auto_voice, "ru-RU-DmitryNeural", "ru-RU-SvetlanaNeural"):
+            if v not in candidates:
+                candidates.append(v)
 
-    for voice in candidates:
-        try:
-            _run_coro_sync(_synth_edge(spoken, mp3_path, voice=voice, rate=rate))
-            if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 400:
-                speech_dur = probe_duration(mp3_path, fallback=min_dur_sec)
-                target_dur = max(float(min_dur_sec), round(speech_dur + 0.4, 2))
-                if _normalize_audio_to_wav(mp3_path, out_wav, target_dur):
-                    return target_dur, f"edge_tts:{voice}"
-        except Exception as exc:
-            print(f"[voice_and_subs] edge-tts ({voice}) failed: {exc}")
+        for voice in candidates:
+            try:
+                _run_coro_sync(_synth_edge(spoken, mp3_path, voice=voice, rate=rate))
+                if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 400:
+                    speech_dur = probe_duration(mp3_path, fallback=min_dur_sec)
+                    target_dur = max(float(min_dur_sec), round(speech_dur + 0.4, 2))
+                    if _normalize_audio_to_wav(mp3_path, out_wav, target_dur):
+                        return target_dur, f"edge_tts:{voice}"
+            except Exception as exc:
+                print(f"[voice_and_subs] edge-tts ({voice}) failed: {exc}")
 
     if _synth_gtts(spoken, mp3_path, lang="ru"):
         speech_dur = probe_duration(mp3_path, fallback=min_dur_sec)
