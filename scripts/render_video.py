@@ -133,13 +133,20 @@ def _fetch_assets(payload: Dict[str, Any], scenes: List[Dict[str, Any]], work_di
         for fn_name in ("prepare_scene_assets", "fetch_media_for_scenes", "build_scene_assets"):
             fn = getattr(media_fetcher, fn_name, None)
             if callable(fn):
-                res = fn(payload=payload, scenes=scenes, work_dir=work_dir)
-                if isinstance(res, list) and res:
-                    return res
+                for call_args, call_kwargs in (
+                    ((scenes, payload, work_dir), {}),
+                    ((scenes, work_dir), {}),
+                    ((payload, work_dir), {}),
+                ):
+                    try:
+                        res = fn(*call_args, **call_kwargs)
+                        if isinstance(res, list) and res:
+                            return res
+                    except TypeError:
+                        continue
     except Exception as exc:
         print(f"[render_video] media_fetcher notice: {exc}")
 
-    # Резервный локальный кадр, если media_fetcher не вернул ассетов
     assets: List[Dict[str, Any]] = []
     img_path = work_dir / "fallback_bg.png"
     if not img_path.exists():
@@ -245,6 +252,7 @@ def _render_single_scene(
         scene_index=idx,
     )
     dur = max(3.0, min(float(dur or min_dur), 16.0))
+    total_frames = max(1, int(round(dur * FPS)))
 
     asset_path_str = str(asset.get("path") or asset.get("file_path") or "").strip()
     asset_path = Path(asset_path_str) if asset_path_str else None
@@ -302,14 +310,19 @@ def _render_single_scene(
             str(out_clip),
         ]
     elif is_image and asset_path is not None:
-        # Плавное движение камеры через crop/scale на высоком разрешении с шагом по кадрам
-        zoom_end = 1.12 if (idx % 2 == 1) else 1.10
-        pan_x = "(iw-ow)*0.5" if (idx % 3 == 0) else ("(iw-ow)*(t/" + f"{max(1.0, dur):.2f})" if idx % 2 == 1 else "(iw-ow)*(1-t/" + f"{max(1.0, dur):.2f})")
-        pan_y = "(ih-oh)*0.45"
+        if idx % 2 == 1:
+            z_expr = "min(zoom+0.0012,1.12)"
+            x_expr = "iw/2-(iw/zoom/2)"
+            y_expr = "ih/2-(ih/zoom/2)"
+        else:
+            z_expr = "if(eq(on,1),1.10,max(zoom-0.0010,1.0))"
+            x_expr = f"((iw-iw/zoom)/2)*(1+sin(on/{max(1, total_frames)}*3.1415)*0.15)"
+            y_expr = "ih/2-(ih/zoom/2)"
         v_chain = (
-            f"scale=iw*1.18:ih*1.18,scale='if(gt(a,{WIDTH}/{HEIGHT}),-1,{WIDTH})':'if(gt(a,{WIDTH}/{HEIGHT}),{HEIGHT},-1)',"
-            f"crop=w='min(iw,{WIDTH}*({zoom_end}-0.10*t/{max(1.0, dur):.2f}))':h='min(ih,{HEIGHT}*({zoom_end}-0.10*t/{max(1.0, dur):.2f}))':x='{pan_x}':y='{pan_y}',"
-            f"scale={WIDTH}:{HEIGHT}:flags=lanczos,fps={FPS},setsar=1,format=yuv420p"
+            f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
+            f"crop={WIDTH}:{HEIGHT},setsar=1,"
+            f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={total_frames}:s={WIDTH}x{HEIGHT}:fps={FPS},"
+            f"setsar=1,format=yuv420p"
         )
         if sub_filter:
             v_chain = f"{v_chain},{sub_filter}"
@@ -378,7 +391,7 @@ def _render_single_scene(
 
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0 or not out_clip.exists() or out_clip.stat().st_size < 1000:
-        print(f"[render_video] Scene {idx} failed: {res.stderr[-300:]}")
+        print(f"[render_video] Scene {idx} failed: {res.stderr[-600:]}")
         return None
 
     print(f"[render_video] Scene {idx}: dur={dur:.2f}s, voice={voice_src}, type={'video' if is_video else 'image'}")
