@@ -1,51 +1,16 @@
-import asyncio
 import logging
 import os
-import re
 import subprocess
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional
 
-logger = logging.getLogger("voice_and_subs")
+import requests
 
-
-def clean_spoken_text(raw_text: str) -> str:
-    """Очищает текст озвучки и титров от JSON, разметки и служебных ключей."""
-    if not raw_text:
-        return ""
-
-    text = str(raw_text)
-
-    # Убираем блоки кода и JSON-подобные конструкции
-    text = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
-    text = re.sub(r"\{.*?\}", " ", text, flags=re.DOTALL)
-
-    # Убираем служебные префиксы вида "title:", "scene_number:", "visual_prompt:", "voiceover:"
-    text = re.sub(
-        r"\b(title|scene_number|scene|visual_prompt|voiceover|caption|hook|cta)\s*[:=]\s*",
-        " ",
-        text,
-        flags=re.IGNORECASE,
-    )
-
-    # Убираем markdown-символы и лишние скобки/кавычки
-    text = re.sub(r"[*_`#\[\]<>|]", " ", text)
-    text = re.sub(r"[\"«»„“”]+", " ", text)
-
-    # Разделяем слипшиеся слова на стыке строчной и заглавной буквы (например: ручнаяКладь -> ручная Кладь)
-    text = re.sub(r"([а-яёa-z])([А-ЯЁA-Z])", r"\1 \2", text)
-
-    # Аккуратно обрабатываем дефисы: убираем случайные склейки вроде "ручкаклад" или лишние пробелы вокруг "-"
-    text = re.sub(r"\s*-\s*", " - ", text)
-
-    # Сжимаем повторяющиеся пробелы и переносы строк
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+logger = logging.getLogger("audio_mixer")
 
 
-def get_audio_duration_sec(audio_path: str) -> float:
-    """Возвращает длительность аудиофайла в секундах через ffprobe."""
-    if not audio_path or not os.path.exists(audio_path):
+def _get_duration(path: str) -> float:
+    if not path or not os.path.exists(path):
         return 0.0
     try:
         cmd = [
@@ -56,131 +21,120 @@ def get_audio_duration_sec(audio_path: str) -> float:
             "format=duration",
             "-of",
             "default=noprint_wrappers=1:nokey=1",
-            audio_path,
+            path,
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
         if res.returncode == 0 and res.stdout.strip():
-            return max(0.1, float(res.stdout.strip()))
+            return max(0.5, float(res.stdout.strip()))
     except Exception as exc:
-        logger.warning("ffprobe failed for %s: %s", audio_path, exc)
+        logger.warning("ffprobe failed for %s: %s", path, exc)
     return 0.0
 
 
-def _make_silent_wav(out_path: str, duration_sec: float = 4.0) -> str:
-    """Создаёт тихий WAV-файл как крайний аварийный резерв."""
-    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+def _try_fetch_sfx(prompt: str, out_path: Path, duration_sec: float) -> bool:
+    """Опциональный запрос звукового эффекта/атмосферы, если заданы ключ и URL."""
+    api_key = (os.getenv("RANVIK_API_KEY") or os.getenv("AUDIO_API_KEY") or "").strip()
+    sfx_url = (os.getenv("SFX_GEN_URL") or "").strip()
+    if not api_key or not sfx_url or not prompt:
+        return False
+
+    try:
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "prompt": prompt[:300],
+            "duration_seconds": min(max(2.0, duration_sec), 15.0),
+        }
+        resp = requests.post(sfx_url, json=payload, headers=headers, timeout=40)
+        if resp.status_code != 200:
+            logger.warning("SFX API status %s: %s", resp.status_code, resp.text[:180])
+            return False
+
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if "audio" in ctype or "mpeg" in ctype or "wav" in ctype:
+            out_path.write_bytes(resp.content)
+            return out_path.exists() and out_path.stat().st_size > 500
+
+        data = resp.json()
+        audio_url = data.get("url") or data.get("audio_url")
+        if audio_url:
+            r2 = requests.get(audio_url, timeout=40)
+            if r2.status_code == 200 and len(r2.content) > 500:
+                out_path.write_bytes(r2.content)
+                return True
+    except Exception as exc:
+        logger.warning("SFX API failed: %s", exc)
+    return False
+
+
+def _generate_ambient_bed(out_path: Path, duration_sec: float, mood: str = "promo") -> str:
+    """Создаёт мягкий фоновый саунд/подложку через FFmpeg без резких частот."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    dur = max(1.0, duration_sec)
+    fade_out_start = max(0.0, dur - 1.5)
+
+    # Лёгкий тёплый пульс + мягкий фильтр, чтобы не утомлял и хорошо ложился под голос
+    freq = 110 if "cinema" in (mood or "").lower() else 130
+    filter_chain = (
+        f"sine=frequency={freq}:duration={dur:.2f},"
+        f"lowpass=f=320,"
+        f"volume=0.06,"
+        f"afade=t=in:st=0:d=1.0,"
+        f"afade=t=out:st={fade_out_start:.2f}:d=1.5"
+    )
     cmd = [
         "ffmpeg",
         "-y",
         "-f",
         "lavfi",
         "-i",
-        "anullsrc=r=44100:cl=mono",
-        "-t",
-        f"{max(0.5, duration_sec):.2f}",
+        filter_chain,
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
         "-c:a",
-        "pcm_s16le",
-        out_path,
+        "aac",
+        "-b:a",
+        "128k",
+        str(out_path),
     ]
-    subprocess.run(cmd, capture_output=True, text=True, timeout=20)
-    return out_path
+    subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    return str(out_path)
 
 
-async def _synth_edge_tts(text: str, out_path: str, voices: List[str], rate: str = "+0%") -> bool:
-    """Пробует озвучить текст через edge-tts с перебором голосов."""
-    try:
-        import edge_tts  # type: ignore
-    except ImportError as exc:
-        logger.warning("edge_tts is not installed: %s", exc)
-        return False
-
-    for voice in voices:
-        try:
-            communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate)
-            await communicate.save(out_path)
-            if os.path.exists(out_path) and os.path.getsize(out_path) > 200:
-                return True
-        except Exception as exc:
-            logger.warning("edge-tts failed for voice=%s: %s", voice, exc)
-    return False
-
-
-def _synth_gtts(text: str, out_path: str, lang: str = "ru") -> bool:
-    """Резервная озвучка через gTTS."""
-    try:
-        from gtts import gTTS  # type: ignore
-
-        tts = gTTS(text=text, lang=lang, slow=False)
-        tts.save(out_path)
-        return os.path.exists(out_path) and os.path.getsize(out_path) > 200
-    except Exception as exc:
-        logger.warning("gTTS fallback failed: %s", exc)
-        return False
-
-
-def synthesize_voiceover(
-    text: str,
+def mix_voice_and_music(
+    voice_path: str,
     out_path: str,
-    min_duration_sec: float = 3.5,
-    voices: List[str] | None = None,
-    rate: str = "+0%",
-) -> Tuple[str, float, str]:
+    music_path: Optional[str] = None,
+    sfx_prompts: Optional[List[str]] = None,
+    mode: str = "promo_link",
+) -> str:
     """
-    Генерирует озвучку сцены и возвращает (путь_к_файлу, длительность_сек, движок).
+    Сводит голос диктора с музыкой/атмосферой и автоприглушением фона под речью.
+    Возвращает путь к итоговому аудиофайлу (.m4a/.aac).
     """
-    cleaned = clean_spoken_text(text)
-    if not cleaned:
-        cleaned = "Продолжаем обзор"
-
-    voice_list = voices or [
-        os.environ.get("EDGE_TTS_VOICE", "ru-RU-DmitryNeural"),
-        "ru-RU-SvetlanaNeural",
-    ]
-
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    voice_dur = max(1.0, _get_duration(voice_path))
 
-    # 1. Пробуем edge-tts
-    ok_edge = asyncio.run(_synth_edge_tts(cleaned, out_path, voice_list, rate=rate))
-    if ok_edge:
-        dur = get_audio_duration_sec(out_path)
-        if dur > 0:
-            return out_path, dur, "edge-tts"
+    bed_path = Path(out_path).with_name(Path(out_path).stem + "_bed.m4a")
+    used_bed = ""
 
-    # 2. Пробуем gTTS
-    ok_gtts = _synth_gtts(cleaned, out_path, lang="ru")
-    if ok_gtts:
-        dur = get_audio_duration_sec(out_path)
-        if dur > 0:
-            return out_path, dur, "gTTS"
-
-    # 3. Аварийная тишина, чтобы сборка не упала
-    fallback_dur = max(float(min_duration_sec), 4.0)
-    _make_silent_wav(out_path, duration_sec=fallback_dur)
-    return out_path, get_audio_duration_sec(out_path) or fallback_dur, "silence_fallback"
-
-
-def wrap_subtitle_lines(text: str, max_chars_per_line: int = 24, max_lines: int = 2) -> str:
-    """Форматирует титры в короткие читаемые строки без склеек и лишних символов."""
-    cleaned = clean_spoken_text(text).upper()
-    if not cleaned:
-        return ""
-
-    words = cleaned.split()
-    lines: List[str] = []
-    current = ""
-
-    for word in words:
-        candidate = f"{current} {word}".strip() if current else word
-        if len(candidate) <= max_chars_per_line:
-            current = candidate
+    # 1. Если передан готовый музыкальный файл
+    if music_path and os.path.exists(music_path) and os.path.getsize(music_path) > 500:
+        used_bed = music_path
+    else:
+        # 2. Пробуем SFX/атмосферу по первому промпту, если заданы URL и ключ
+        first_prompt = (sfx_prompts or [""])[0]
+        if _try_fetch_sfx(first_prompt, bed_path, min(voice_dur, 10.0)):
+            used_bed = str(bed_path)
         else:
-            if current:
-                lines.append(current)
-            current = word
-            if len(lines) >= max_lines:
-                break
+            # 3. Надёжный локальный музыкально-атмосферный фон
+            used_bed = _generate_ambient_bed(bed_path, voice_dur, mood=mode)
 
-    if current and len(lines) < max_lines:
-        lines.append(current)
-
-    return "\n".join(lines[:max_lines])
+    # Сводим голос + зацикленный/обрезанный фон с приглушением фона под речью
+    filter_complex = (
+        f"[0:a]a
