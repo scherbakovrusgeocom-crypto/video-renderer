@@ -177,7 +177,7 @@ def mix_voice_and_music(
                 "-c:a",
                 "aac",
                 "-b:a",
-                "192k",
+                "160k",
                 str(out_path),
             ],
             capture_output=True,
