@@ -76,7 +76,6 @@ def _generate_ambient_bed(out_path: Path, duration_sec: float, mood: str = "prom
     dur = max(1.0, duration_sec)
     fade_out_start = max(0.0, dur - 1.5)
 
-    # Лёгкий тёплый пульс + мягкий фильтр, чтобы не утомлял и хорошо ложился под голос
     freq = 110 if "cinema" in (mood or "").lower() else 130
     filter_chain = (
         f"sine=frequency={freq}:duration={dur:.2f},"
@@ -123,18 +122,67 @@ def mix_voice_and_music(
     bed_path = Path(out_path).with_name(Path(out_path).stem + "_bed.m4a")
     used_bed = ""
 
-    # 1. Если передан готовый музыкальный файл
     if music_path and os.path.exists(music_path) and os.path.getsize(music_path) > 500:
         used_bed = music_path
     else:
-        # 2. Пробуем SFX/атмосферу по первому промпту, если заданы URL и ключ
         first_prompt = (sfx_prompts or [""])[0]
         if _try_fetch_sfx(first_prompt, bed_path, min(voice_dur, 10.0)):
             used_bed = str(bed_path)
         else:
-            # 3. Надёжный локальный музыкально-атмосферный фон
             used_bed = _generate_ambient_bed(bed_path, voice_dur, mood=mode)
 
-    # Сводим голос + зацикленный/обрезанный фон с приглушением фона под речью
-    filter_complex = (
-        f"[0:a]a
+    voice_fmt = "[0:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume=1.15[voice];"
+    bg_fmt = (
+        f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+        f"aloop=loop=-1:size=2147483647,atrim=0:{voice_dur:.2f},volume=0.22[bg_raw];"
+    )
+    mix_fmt = (
+        "[bg_raw][voice]sidechaincompress=threshold=0.04:ratio=6:attack=30:release=250:level_sc=1[bg_ducked];"
+        "[voice][bg_ducked]amix=inputs=2:duration=first:dropout_transition=2[outa]"
+    )
+    filter_complex = voice_fmt + bg_fmt + mix_fmt
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        voice_path,
+        "-i",
+        used_bed,
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        "[outa]",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-t",
+        f"{voice_dur:.2f}",
+        str(out_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    if res.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) < 500:
+        logger.warning("Audio mix fallback to voice only. stderr: %s", (res.stderr or "")[-300:])
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                voice_path,
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                str(out_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    return str(out_path)
