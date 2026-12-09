@@ -1,3 +1,4 @@
+
 import asyncio
 import logging
 import os
@@ -262,3 +263,10 @@ def wrap_subtitle_lines(text: str, max_chars_per_line: int = 24, max_lines: int 
         lines.append(current)
 
     return "\n".join(lines[:max_lines])
+    
+    def get_audio_duration(path: str, fallback: float = 6.0) -> float:
+    """Совместимость со старыми вызовами: возвращает длительность медиафайла в секундах."""
+    dur = get_audio_duration_sec(path)
+    if dur > 0:
+        return dur
+    return float(fallback)
