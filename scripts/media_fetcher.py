@@ -185,7 +185,6 @@ def _try_pruna_video(
     duration = int(os.getenv("PRUNA_DURATION") or "5")
     fps = int(os.getenv("PRUNA_FPS") or "24")
 
-    # Для вертикального формата 9:16 в 720p (720x1280) или 1080p (1080x1920)
     if resolution == "1080p":
         w, h = 1080, 1920
     else:
@@ -336,7 +335,6 @@ def fetch_scene_media(
     out_img = work_dir / f"scene_{scene_index + 1:02d}.jpg"
     out_vid = work_dir / f"scene_{scene_index + 1:02d}.mp4"
 
-    # Сначала готовим базовый кадр (он же может пойти как frameImage для image-to-video)
     existing = scene.get("image_path") or scene.get("media_url") or ""
     if isinstance(existing, str) and existing.strip():
         val = existing.strip()
@@ -356,7 +354,6 @@ def fetch_scene_media(
     else:
         img_file = _make_fallback_image(out_img, scene_index=scene_index, prompt_text=prompt, mode=mode)
 
-    # Ограничиваем число сцен с AI-видео, чтобы не сжечь баланс на тестах
     max_video_scenes = int(os.getenv("PRUNA_VIDEO_SCENES") or "1")
     if scene_index < max_video_scenes:
         vid_file = _try_pruna_video(prompt=prompt, ref_image_path=img_file, out_video_path=out_vid)
