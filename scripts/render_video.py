@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from audio_mixer import mix_voice_and_music
 from media_fetcher import fetch_scene_media
@@ -75,6 +75,31 @@ def _find_font_path() -> str:
         if os.path.exists(p):
             return p
     return ""
+
+
+def _make_fallback_image(out_path: Path, scene_idx: int) -> Path:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    color = "0x14243b" if scene_idx % 2 == 0 else "0x1e1b38"
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"color=c={color}:s={WIDTH}x{HEIGHT}:d=5",
+        "-frames:v",
+        "1",
+        str(out_path),
+    ]
+    subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    return out_path
+
+
+def _ensure_valid_media(media_path: Optional[str], scene_idx: int, work_dir: Path) -> str:
+    if media_path and os.path.exists(media_path) and os.path.getsize(media_path) > 200:
+        return media_path
+    fallback_img = _make_fallback_image(work_dir / f"fallback_scene_{scene_idx + 1:02d}.jpg", scene_idx)
+    return str(fallback_img)
 
 
 def _render_single_scene(
@@ -204,6 +229,82 @@ def _concat_clips(clips: List[Path], out_video: Path) -> Path:
     return out_video
 
 
+def _mix_final_audio(video_no_audio_or_raw: Path, voice_tracks: List[Path], final_out: Path, work_dir: Path) -> Path:
+    """Склеивает дорожки озвучки и сводит с видео через audio_mixer.mix_voice_and_music при наличии."""
+    if not voice_tracks:
+        shutil.copy2(video_no_audio_or_raw, final_out)
+        return final_out
+
+    concat_voice_list = work_dir / "voice_list.txt"
+    combined_voice = work_dir / "combined_voice.wav"
+    with concat_voice_list.open("w", encoding="utf-8") as f:
+        for vp in voice_tracks:
+            f.write(f"file '{vp.resolve()}'\n")
+
+    res_v = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_voice_list),
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            str(combined_voice),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if res_v.returncode != 0 or not combined_voice.exists():
+        logger.warning("Voice concat fallback to video audio: %s", (res_v.stderr or "")[-400:])
+        shutil.copy2(video_no_audio_or_raw, final_out)
+        return final_out
+
+    mixed_audio = work_dir / "mixed_audio.m4a"
+    try:
+        mix_res = mix_voice_and_music(str(combined_voice), str(mixed_audio))
+        audio_for_mux = Path(mix_res) if mix_res and os.path.exists(str(mix_res)) else combined_voice
+    except Exception as exc:
+        logger.warning("mix_voice_and_music fallback to combined_voice: %s", exc)
+        audio_for_mux = combined_voice
+
+    res_mux = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(video_no_audio_or_raw),
+            "-i",
+            str(audio_for_mux),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            "-shortest",
+            str(final_out),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if res_mux.returncode != 0 or not final_out.exists():
+        logger.warning("Audio mux fallback to concat video: %s", (res_mux.stderr or "")[-400:])
+        shutil.copy2(video_no_audio_or_raw, final_out)
+    return final_out
+
+
 def _adjust_durations(raw_durations: List[float]) -> List[float]:
     if not raw_durations:
         return [6.0] * 8
@@ -236,7 +337,6 @@ def _load_payload(payload_path: str) -> Dict[str, Any]:
 
 def run_render(payload_path: str, output_path: str) -> str:
     payload = _load_payload(payload_path)
-    mode = str(payload.get("mode") or "promo_link")
     scenario = payload.get("scenario") if isinstance(payload.get("scenario"), dict) else {}
     scenes = payload.get("scenes") or scenario.get("scenes") or []
 
@@ -250,4 +350,100 @@ def run_render(payload_path: str, output_path: str) -> str:
         )
         scenes = [{"voiceover": topic, "caption": topic, "visual_prompt": topic}]
 
-    work
+    work_dir = Path("work/render_scenes")
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    prepared_items = []
+    raw_durations: List[float] = []
+
+    for idx, scene in enumerate(scenes):
+        if not isinstance(scene, dict):
+            scene = {"voiceover": str(scene), "caption": str(scene), "visual_prompt": str(scene)}
+
+        raw_voice = str(
+            scene.get("voiceover")
+            or scene.get("narration")
+            or scene.get("text")
+            or scene.get("caption")
+            or "Продолжаем обзор"
+        )
+        raw_caption = str(scene.get("caption") or scene.get("title") or raw_voice)
+        sub_text = wrap_subtitle_lines(raw_caption)
+
+        voice_file = work_dir / f"voice_{idx + 1:02d}.mp3"
+        _, voice_dur, engine = synthesize_voiceover(raw_voice, str(voice_file), min_duration_sec=3.5)
+        measured_dur = get_audio_duration_sec(str(voice_file)) or voice_dur or 4.0
+        logger.info("Scene %d voice synthesized via %s (%.2fs)", idx + 1, engine, measured_dur)
+
+        media_raw: Optional[str] = None
+        try:
+            fetched = fetch_scene_media(scene, idx, str(work_dir))
+            if isinstance(fetched, (list, tuple)) and fetched:
+                media_raw = str(fetched[0])
+            elif isinstance(fetched, str) and fetched:
+                media_raw = fetched
+        except Exception as exc:
+            logger.warning("Scene %d media fetch fallback: %s", idx + 1, exc)
+
+        media_path = _ensure_valid_media(media_raw, idx, work_dir)
+        prepared_items.append(
+            {
+                "media_path": media_path,
+                "voice_path": str(voice_file),
+                "subtitle_text": sub_text,
+            }
+        )
+        raw_durations.append(max(3.0, measured_dur + 0.4))
+
+    target_durations = _adjust_durations(raw_durations)
+    rendered_clips: List[Path] = []
+    voice_paths: List[Path] = []
+
+    for idx, item in enumerate(prepared_items):
+        clip = _render_single_scene(
+            scene_idx=idx,
+            media_path=item["media_path"],
+            voice_path=item["voice_path"],
+            subtitle_text=item["subtitle_text"],
+            target_dur=target_durations[idx],
+            work_dir=work_dir,
+        )
+        rendered_clips.append(clip)
+        voice_paths.append(Path(item["voice_path"]))
+
+    concat_video = work_dir / "concat_raw.mp4"
+    _concat_clips(rendered_clips, concat_video)
+
+    out_file = Path(output_path)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    _mix_final_audio(concat_video, voice_paths, out_file, work_dir)
+
+    mirror_file = Path("output/final_9x16.mp4")
+    mirror_file.parent.mkdir(parents=True, exist_ok=True)
+    if out_file.resolve() != mirror_file.resolve():
+        shutil.copy2(out_file, mirror_file)
+
+    final_dur = get_audio_duration_sec(str(out_file))
+    logger.info("Render finished: %s (%.2fs)", out_file, final_dur)
+    return str(out_file)
+
+
+def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Render vertical 9:16 video")
+    parser.add_argument("payload_path", nargs="?", default="work/payload.json")
+    parser.add_argument("output_path", nargs="?", default="work/output.mp4")
+    parser.add_argument("--payload", dest="payload_opt", default=None)
+    parser.add_argument("--output", dest="output_opt", default=None)
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = _parse_args(argv)
+    payload_path = args.payload_opt or args.payload_path
+    output_path = args.output_opt or args.output_path
+    run_render(payload_path, output_path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
