@@ -39,10 +39,10 @@ jobs:
         env:
           PYTHONPATH: scripts
           RANVIK_API_KEY: ${{ secrets.RANVIK_API_KEY }}
-          RANVIK_VIDEO_MODEL: "luma-ray-32"
-          LUMA_RESOLUTION: "360p"
-          LUMA_DURATION: "5s"
-          RANVIK_AI_SCENES: "1"
+          PRUNA_VIDEO_MODEL: "prunaai-p-video-0"
+          PRUNA_RESOLUTION: "720p"
+          PRUNA_DURATION: "5"
+          PRUNA_VIDEO_SCENES: "1"
         run: |
           python3 scripts/render_video.py work/payload.json work/output.mp4
           if [ ! -s "work/output.mp4" ] && [ -s "output/final_9x16.mp4" ]; then
