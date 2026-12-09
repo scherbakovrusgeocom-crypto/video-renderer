@@ -11,7 +11,35 @@ from typing import Any, Dict, List
 
 from audio_mixer import mix_voice_and_music
 from media_fetcher import fetch_scene_media
-from voice_and_subs import get_audio_duration_sec, synthesize_voiceover, wrap_subtitle_lines
+from voice_and_subs import synthesize_voiceover, wrap_subtitle_lines
+
+try:
+    from voice_and_subs import get_audio_duration_sec
+except ImportError:
+    def get_audio_duration_sec(audio_path: str) -> float:
+        if not audio_path or not os.path.exists(audio_path):
+            return 0.0
+        try:
+            res = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    audio_path,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return max(0.1, float(res.stdout.strip()))
+        except Exception:
+            pass
+        return 0.0
 
 logging.basicConfig(
     level=logging.INFO,
@@ -222,150 +250,4 @@ def run_render(payload_path: str, output_path: str) -> str:
         )
         scenes = [{"voiceover": topic, "caption": topic, "visual_prompt": topic}]
 
-    work_dir = Path(output_path).resolve().parent / "work_render"
-    work_dir.mkdir(parents=True, exist_ok=True)
-
-    scene_assets: List[Dict[str, Any]] = []
-    sfx_prompts: List[str] = []
-
-    for idx, scene in enumerate(scenes):
-        if not isinstance(scene, dict):
-            scene = {"voiceover": str(scene)}
-
-        spoken_raw = (
-            scene.get("voiceover")
-            or scene.get("narration")
-            or scene.get("text")
-            or scene.get("caption")
-            or ""
-        )
-        sub_raw = scene.get("caption") or scene.get("subtitle") or spoken_raw
-
-        voice_file = str(work_dir / f"voice_{idx + 1:02d}.mp3")
-        _, v_dur, engine = synthesize_voiceover(spoken_raw, voice_file, min_duration_sec=4.0)
-        logger.info("Scene %d voice (%s): %.2fs", idx + 1, engine, v_dur)
-
-        media_file = fetch_scene_media(scene, scene_index=idx, work_dir=work_dir, mode=mode)
-        sub_lines = wrap_subtitle_lines(sub_raw, max_chars_per_line=22, max_lines=2)
-
-        sfx_hint = scene.get("ambience_prompt") or scene.get("sfx_prompt") or scene.get("visual_prompt")
-        if isinstance(sfx_hint, str) and sfx_hint.strip():
-            sfx_prompts.append(sfx_hint.strip())
-
-        scene_assets.append(
-            {
-                "media": media_file,
-                "voice": voice_file,
-                "sub": sub_lines,
-                "dur": max(3.5, v_dur + 0.6),
-            }
-        )
-
-    durations = _adjust_durations([item["dur"] for item in scene_assets])
-
-    rendered_clips: List[Path] = []
-    for idx, item in enumerate(scene_assets):
-        clip = _render_single_scene(
-            scene_idx=idx,
-            media_path=item["media"],
-            voice_path=item["voice"],
-            subtitle_text=item["sub"],
-            target_dur=durations[idx],
-            work_dir=work_dir,
-        )
-        rendered_clips.append(clip)
-
-    raw_video = work_dir / "merged_video.mp4"
-    _concat_clips(rendered_clips, raw_video)
-
-    voice_concat_list = work_dir / "voices_list.txt"
-    with voice_concat_list.open("w", encoding="utf-8") as f:
-        for item in scene_assets:
-            f.write(f"file '{Path(item['voice']).resolve()}'\n")
-
-    raw_voice_track = work_dir / "voice_all.m4a"
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            str(voice_concat_list),
-            "-ar",
-            "44100",
-            "-ac",
-            "2",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "160k",
-            str(raw_voice_track),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-
-    mixed_audio = work_dir / "final_audio.m4a"
-    mix_voice_and_music(
-        voice_path=str(raw_voice_track) if raw_voice_track.exists() else scene_assets[0]["voice"],
-        out_path=str(mixed_audio),
-        sfx_prompts=sfx_prompts,
-        mode=mode,
-    )
-
-    out_file = Path(output_path).resolve()
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-
-    mux_cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        str(raw_video),
-        "-i",
-        str(mixed_audio),
-        "-map",
-        "0:v:0",
-        "-map",
-        "1:a:0",
-        "-c:v",
-        "copy",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-shortest",
-        str(out_file),
-    ]
-    res = subprocess.run(mux_cmd, capture_output=True, text=True, timeout=120)
-    if res.returncode != 0 or not out_file.exists() or out_file.stat().st_size < 1000:
-        logger.error("Final mux failed:\n%s", (res.stderr or "")[-800:])
-        raise RuntimeError("Failed to mux final video")
-
-    compat_out = Path("output/final_9x16.mp4").resolve()
-    compat_out.parent.mkdir(parents=True, exist_ok=True)
-    if compat_out != out_file:
-        shutil.copy2(out_file, compat_out)
-
-    final_dur = get_audio_duration_sec(str(out_file))
-    logger.info("[render_video] Done: %s (%.1fs)", out_file, final_dur)
-    return str(out_file)
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Render vertical 9:16 video")
-    parser.add_argument("output_mp4", help="Output MP4 path, e.g. work/output.mp4")
-    parser.add_argument("payload_json", help="Payload JSON path, e.g. work/payload.json")
-    args = parser.parse_args()
-    run_render(args.payload_json, args.output_mp4)
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except Exception as exc:
-        logger.exception("Render failed: %s", exc)
-        sys.exit(1)
+    work
