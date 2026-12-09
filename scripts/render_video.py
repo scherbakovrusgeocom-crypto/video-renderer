@@ -9,37 +9,13 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
 from audio_mixer import mix_voice_and_music
 from media_fetcher import fetch_scene_media
-from voice_and_subs import synthesize_voiceover, wrap_subtitle_lines
-
-try:
-    from voice_and_subs import get_audio_duration_sec
-except ImportError:
-    def get_audio_duration_sec(audio_path: str) -> float:
-        if not audio_path or not os.path.exists(audio_path):
-            return 0.0
-        try:
-            res = subprocess.run(
-                [
-                    "ffprobe",
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "format=duration",
-                    "-of",
-                    "default=noprint_wrappers=1:nokey=1",
-                    audio_path,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                return max(0.1, float(res.stdout.strip()))
-        except Exception:
-            pass
-        return 0.0
+from voice_and_subs import get_audio_duration_sec, synthesize_voiceover, wrap_subtitle_lines
 
 logging.basicConfig(
     level=logging.INFO,
@@ -77,31 +53,6 @@ def _find_font_path() -> str:
     return ""
 
 
-def _make_fallback_image(out_path: Path, scene_idx: int) -> Path:
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    color = "0x14243b" if scene_idx % 2 == 0 else "0x1e1b38"
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-f",
-        "lavfi",
-        "-i",
-        f"color=c={color}:s={WIDTH}x{HEIGHT}:d=5",
-        "-frames:v",
-        "1",
-        str(out_path),
-    ]
-    subprocess.run(cmd, capture_output=True, text=True, timeout=20)
-    return out_path
-
-
-def _ensure_valid_media(media_path: Optional[str], scene_idx: int, work_dir: Path) -> str:
-    if media_path and os.path.exists(media_path) and os.path.getsize(media_path) > 200:
-        return media_path
-    fallback_img = _make_fallback_image(work_dir / f"fallback_scene_{scene_idx + 1:02d}.jpg", scene_idx)
-    return str(fallback_img)
-
-
 def _render_single_scene(
     scene_idx: int,
     media_path: str,
@@ -110,7 +61,6 @@ def _render_single_scene(
     target_dur: float,
     work_dir: Path,
 ) -> Path:
-    """Рендерит одну сцену 1080x1920 из картинки (.jpg/.png) или видео (.mp4) + голос + титры."""
     out_scene = work_dir / f"clip_{scene_idx + 1:02d}.mp4"
     dur = max(2.5, min(float(target_dur), 20.0))
     is_video = str(media_path).lower().endswith(".mp4")
@@ -229,10 +179,9 @@ def _concat_clips(clips: List[Path], out_video: Path) -> Path:
     return out_video
 
 
-def _mix_final_audio(video_no_audio_or_raw: Path, voice_tracks: List[Path], final_out: Path, work_dir: Path) -> Path:
-    """Склеивает дорожки озвучки и сводит с видео через audio_mixer.mix_voice_and_music при наличии."""
+def _mix_final_audio(video_raw: Path, voice_tracks: List[Path], final_out: Path, work_dir: Path) -> Path:
     if not voice_tracks:
-        shutil.copy2(video_no_audio_or_raw, final_out)
+        shutil.copy2(video_raw, final_out)
         return final_out
 
     concat_voice_list = work_dir / "voice_list.txt"
@@ -262,8 +211,7 @@ def _mix_final_audio(video_no_audio_or_raw: Path, voice_tracks: List[Path], fina
         timeout=120,
     )
     if res_v.returncode != 0 or not combined_voice.exists():
-        logger.warning("Voice concat fallback to video audio: %s", (res_v.stderr or "")[-400:])
-        shutil.copy2(video_no_audio_or_raw, final_out)
+        shutil.copy2(video_raw, final_out)
         return final_out
 
     mixed_audio = work_dir / "mixed_audio.m4a"
@@ -271,7 +219,7 @@ def _mix_final_audio(video_no_audio_or_raw: Path, voice_tracks: List[Path], fina
         mix_res = mix_voice_and_music(str(combined_voice), str(mixed_audio))
         audio_for_mux = Path(mix_res) if mix_res and os.path.exists(str(mix_res)) else combined_voice
     except Exception as exc:
-        logger.warning("mix_voice_and_music fallback to combined_voice: %s", exc)
+        logger.warning("mix_voice_and_music fallback: %s", exc)
         audio_for_mux = combined_voice
 
     res_mux = subprocess.run(
@@ -279,7 +227,7 @@ def _mix_final_audio(video_no_audio_or_raw: Path, voice_tracks: List[Path], fina
             "ffmpeg",
             "-y",
             "-i",
-            str(video_no_audio_or_raw),
+            str(video_raw),
             "-i",
             str(audio_for_mux),
             "-map",
@@ -300,8 +248,7 @@ def _mix_final_audio(video_no_audio_or_raw: Path, voice_tracks: List[Path], fina
         timeout=180,
     )
     if res_mux.returncode != 0 or not final_out.exists():
-        logger.warning("Audio mux fallback to concat video: %s", (res_mux.stderr or "")[-400:])
-        shutil.copy2(video_no_audio_or_raw, final_out)
+        shutil.copy2(video_raw, final_out)
     return final_out
 
 
@@ -373,19 +320,9 @@ def run_render(payload_path: str, output_path: str) -> str:
         voice_file = work_dir / f"voice_{idx + 1:02d}.mp3"
         _, voice_dur, engine = synthesize_voiceover(raw_voice, str(voice_file), min_duration_sec=3.5)
         measured_dur = get_audio_duration_sec(str(voice_file)) or voice_dur or 4.0
-        logger.info("Scene %d voice synthesized via %s (%.2fs)", idx + 1, engine, measured_dur)
+        logger.info("Scene %d voice via %s (%.2fs)", idx + 1, engine, measured_dur)
 
-        media_raw: Optional[str] = None
-        try:
-            fetched = fetch_scene_media(scene, idx, str(work_dir))
-            if isinstance(fetched, (list, tuple)) and fetched:
-                media_raw = str(fetched[0])
-            elif isinstance(fetched, str) and fetched:
-                media_raw = fetched
-        except Exception as exc:
-            logger.warning("Scene %d media fetch fallback: %s", idx + 1, exc)
-
-        media_path = _ensure_valid_media(media_raw, idx, work_dir)
+        media_path = fetch_scene_media(scene, idx, str(work_dir)) or ""
         prepared_items.append(
             {
                 "media_path": media_path,
