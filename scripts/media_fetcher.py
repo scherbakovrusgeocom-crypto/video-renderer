@@ -79,16 +79,19 @@ def _generate_card_image(title: str, scene_idx: int, dest: Path) -> str:
     return str(dest)
 
 
-def fetch_scene_media(scene: Dict[str, Any], scene_idx: int, work_dir: str) -> Optional[str]:
+def fetch_scene_media(scene: Any, scene_idx: int, work_dir: str) -> Optional[str]:
+    """Возвращает путь к локальному медиафайлу (.jpg/.png/.webp/.mp4) для сцены."""
     base_dir = Path(work_dir)
     base_dir.mkdir(parents=True, exist_ok=True)
 
+    scene_dict: Dict[str, Any] = scene if isinstance(scene, dict) else {"caption": str(scene)}
+
     candidate = (
-        scene.get("media_path")
-        or scene.get("image_path")
-        or scene.get("video_path")
-        or scene.get("media_url")
-        or scene.get("url")
+        scene_dict.get("media_path")
+        or scene_dict.get("image_path")
+        or scene_dict.get("video_path")
+        or scene_dict.get("media_url")
+        or scene_dict.get("url")
     )
 
     if isinstance(candidate, str) and candidate.strip():
@@ -105,6 +108,11 @@ def fetch_scene_media(scene: Dict[str, Any], scene_idx: int, work_dir: str) -> O
             if _download_file(src, downloaded):
                 return str(downloaded)
 
-    title = str(scene.get("visual_prompt") or scene.get("caption") or scene.get("title") or "")
+    title = str(
+        scene_dict.get("visual_prompt")
+        or scene_dict.get("caption")
+        or scene_dict.get("title")
+        or ""
+    )
     card_path = base_dir / f"card_{scene_idx + 1:02d}.jpg"
     return _generate_card_image(title, scene_idx, card_path)
