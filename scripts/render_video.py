@@ -126,7 +126,8 @@ MAX_TOTAL_SEC = 58.0
 def _escape_drawtext(text: str) -> str:
     if not text:
         return ""
-    s = text.replace("\\", "\\\\")
+    s = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    s = s.replace("\\", "\\\\")
     s = s.replace(":", "\\:")
     s = s.replace("'", "’")
     s = s.replace("%", "\\%")
