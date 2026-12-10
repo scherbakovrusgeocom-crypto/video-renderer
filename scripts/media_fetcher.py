@@ -2,6 +2,7 @@ import logging
 import os
 import shutil
 import subprocess
+import textwrap
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
@@ -10,21 +11,53 @@ import requests
 
 logger = logging.getLogger("media_fetcher")
 
+CONTENT_TYPE_EXT = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+}
 
-def _download_file(url: str, dest: Path) -> bool:
+
+def _find_cyrillic_font() -> str:
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return ""
+
+
+def _download_file(url: str, dest_base: Path) -> Optional[Path]:
     try:
         resp = requests.get(url, timeout=30, stream=True)
         if resp.status_code != 200:
-            return False
+            return None
+
+        header_ct = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        url_ext = Path(urlparse(url).path).suffix.lower()
+        ext = CONTENT_TYPE_EXT.get(header_ct) or (
+            url_ext if url_ext in (".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov") else ".jpg"
+        )
+        dest = dest_base.with_suffix(ext)
         dest.parent.mkdir(parents=True, exist_ok=True)
+
         with dest.open("wb") as f:
             for chunk in resp.iter_content(chunk_size=65536):
                 if chunk:
                     f.write(chunk)
-        return dest.exists() and dest.stat().st_size > 500
+
+        if dest.exists() and dest.stat().st_size > 500:
+            return dest
+        return None
     except Exception as exc:
         logger.warning("Download failed for %s: %s", url, exc)
-        return False
+        return None
 
 
 def _generate_card_image(title: str, scene_idx: int, dest: Path) -> str:
@@ -50,10 +83,21 @@ def _generate_card_image(title: str, scene_idx: int, dest: Path) -> str:
             b = int(c1[2] * (1 - t) + c2[2] * t)
             draw.line([(0, y), (w, y)], fill=(r, g, b))
 
-        draw.rounded_rectangle([80, 560, w - 80, h - 560], radius=36, fill=(10, 15, 28))
-        label = (title or f"Сцена {scene_idx + 1}").strip()[:80]
-        font = ImageFont.load_default()
-        draw.text((130, 920), label, fill=(255, 255, 255), font=font)
+        draw.rounded_rectangle([70, 540, w - 70, h - 540], radius=36, fill=(10, 15, 28))
+
+        font_path = _find_cyrillic_font()
+        if font_path:
+            font = ImageFont.truetype(font_path, 46)
+            small_font = ImageFont.truetype(font_path, 28)
+        else:
+            font = ImageFont.load_default()
+            small_font = font
+
+        raw_label = " ".join((title or f"Сцена {scene_idx + 1}").split())[:120]
+        wrapped = textwrap.fill(raw_label, width=22)
+        draw.text((120, 620), f"СЦЕНА {scene_idx + 1:02d}", fill=(148, 163, 184), font=small_font)
+        draw.multiline_text((120, 720), wrapped, fill=(255, 255, 255), font=font, spacing=18)
+
         img.save(dest, format="JPEG", quality=90)
         if dest.exists() and dest.stat().st_size > 500:
             return str(dest)
@@ -102,10 +146,8 @@ def fetch_scene_media(scene: Any, scene_idx: int, work_dir: str) -> Optional[str
             shutil.copy2(src, copied)
             return str(copied)
         if src.startswith(("http://", "https://")):
-            parsed_ext = Path(urlparse(src).path).suffix.lower()
-            ext = parsed_ext if parsed_ext in (".jpg", ".jpeg", ".png", ".webp", ".mp4") else ".jpg"
-            downloaded = base_dir / f"scene_{scene_idx + 1:02d}{ext}"
-            if _download_file(src, downloaded):
+            downloaded = _download_file(src, base_dir / f"scene_{scene_idx + 1:02d}")
+            if downloaded is not None:
                 return str(downloaded)
 
     title = str(
