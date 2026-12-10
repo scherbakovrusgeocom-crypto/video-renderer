@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import logging
 import os
 import re
@@ -124,8 +125,6 @@ def _synth_edge_tts(text: str, out_path: str, voices: List[str], rate: str = "+0
         loop = None
 
     if loop and loop.is_running():
-        import concurrent.futures
-
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             return pool.submit(
                 asyncio.run,
