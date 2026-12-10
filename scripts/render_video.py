@@ -14,35 +14,101 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from audio_mixer import mix_voice_and_music
 from media_fetcher import fetch_scene_media
-from voice_and_subs import synthesize_voiceover, wrap_subtitle_lines
 
 try:
-    from voice_and_subs import get_audio_duration_sec
+    from voice_and_subs import synthesize_voiceover, wrap_subtitle_lines
 except ImportError:
-    def get_audio_duration_sec(audio_path: str) -> float:
-        if not audio_path or not os.path.exists(audio_path):
-            return 0.0
-        try:
-            res = subprocess.run(
-                [
-                    "ffprobe",
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "format=duration",
-                    "-of",
-                    "default=noprint_wrappers=1:nokey=1",
-                    audio_path,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                return max(0.1, float(res.stdout.strip()))
-        except Exception:
-            pass
+    def synthesize_voiceover(
+        text: str,
+        out_path: str,
+        min_duration_sec: float = 3.5,
+        voices: Optional[List[str]] = None,
+        rate: str = "+0%",
+    ):
+        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+        dur = max(float(min_duration_sec), 4.0)
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=mono",
+                "-t",
+                f"{dur:.2f}",
+                "-c:a",
+                "pcm_s16le",
+                out_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        return out_path, dur, "silence_fallback"
+
+    def wrap_subtitle_lines(text: str, max_chars_per_line: int = 24, max_lines: int = 2) -> str:
+        words = str(text or "").upper().split()
+        lines: List[str] = []
+        cur = ""
+        for w in words:
+            cand = f"{cur} {w}".strip() if cur else w
+            if len(cand) <= max_chars_per_line:
+                cur = cand
+            else:
+                if cur:
+                    lines.append(cur)
+                cur = w
+                if len(lines) >= max_lines:
+                    break
+        if cur and len(lines) < max_lines:
+            lines.append(cur)
+        return "\n".join(lines[:max_lines])
+
+
+def _probe_via_ffprobe(audio_path: str) -> float:
+    if not audio_path or not os.path.exists(audio_path):
         return 0.0
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                audio_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return max(0.1, float(res.stdout.strip()))
+    except Exception:
+        pass
+    return 0.0
+
+
+def get_audio_duration_sec(audio_path: str) -> float:
+    """Универсальный замер длительности: совместим с любой версией voice_and_subs.py."""
+    if not audio_path or not os.path.exists(audio_path):
+        return 0.0
+    try:
+        import voice_and_subs as vs  # type: ignore
+
+        for fn_name in ("get_audio_duration_sec", "get_audio_duration", "probe_duration"):
+            fn = getattr(vs, fn_name, None)
+            if callable(fn):
+                val = fn(audio_path)
+                if isinstance(val, (int, float)) and val > 0:
+                    return float(val)
+    except Exception:
+        pass
+    return _probe_via_ffprobe(audio_path)
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -114,10 +180,9 @@ def _render_single_scene(
     target_dur: float,
     work_dir: Path,
 ) -> Path:
-    """Рендерит одну сцену 1080x1920 из картинки или видео + голос + титры."""
     out_scene = work_dir / f"clip_{scene_idx + 1:02d}.mp4"
     dur = max(2.5, min(float(target_dur), 20.0))
-    is_video = str(media_path).lower().endswith(".mp4")
+    is_video = str(media_path).lower().endswith((".mp4", ".mov"))
     input_args = ["-stream_loop", "-1", "-i", media_path] if is_video else ["-loop", "1", "-i", media_path]
 
     for include_subs in (True, False):
