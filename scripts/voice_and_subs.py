@@ -13,8 +13,8 @@ logger = logging.getLogger("voice_and_subs")
 
 RANVIK_API_KEY = os.environ.get("RANVIK_API_KEY", "")
 RANVIK_BASE_URL = "https://api.ranvik.ru/v1"
-# Голос по умолчанию. Для русского языка можно попробовать: 98655a12fa944e26b274c535e5e03842, b347db033a6549378b48d00acb0d06cd
-FISH_VOICE_ID = os.environ.get("FISH_VOICE_ID", "b347db033a6549378b48d00acb0d06cd")
+# Попробуем этот ID для русского языка. Если не подойдет, поменяйте на: bf322df2096a46f18c579d0baa36f41d или 933563129e564b19a115bedd57b7406a
+FISH_VOICE_ID = os.environ.get("FISH_VOICE_ID", "98655a12fa944e26b274c535e5e03842")
 
 def clean_spoken_text(raw_text: str) -> str:
     if not raw_text: return ""
