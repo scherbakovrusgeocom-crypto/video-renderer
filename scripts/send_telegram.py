@@ -13,7 +13,9 @@ def _resolve_video_path(arg_path: str | None) -> Path:
     for p in candidates:
         if p.exists() and p.is_file() and p.stat().st_size > 1024:
             return p
-    raise RuntimeError("Rendered video file is missing or empty (checked work/output.mp4 and output/final_9x16.mp4)")
+    raise RuntimeError(
+        "Rendered video file is missing or empty (checked work/output.mp4 and output/final_9x16.mp4)"
+    )
 
 
 def main() -> None:
