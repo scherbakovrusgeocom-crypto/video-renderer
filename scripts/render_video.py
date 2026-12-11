@@ -93,11 +93,10 @@ def _probe_via_ffprobe(audio_path: str) -> float:
 
 
 def get_audio_duration_sec(audio_path: str) -> float:
-    """Универсальный замер длительности: совместим с любой версией voice_and_subs.py."""
     if not audio_path or not os.path.exists(audio_path):
         return 0.0
     try:
-        import voice_and_subs as vs  # type: ignore
+        import voice_and_subs as vs
 
         for fn_name in ("get_audio_duration_sec", "get_audio_duration", "probe_duration"):
             fn = getattr(vs, fn_name, None)
@@ -460,4 +459,17 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("payload_path", nargs="?", default="work/payload.json")
     parser.add_argument("output_path", nargs="?", default="work/output.mp4")
     parser.add_argument("--payload", dest="payload_opt", default=None)
-    parser.add
+    parser.add_argument("--output", dest="output_opt", default=None)
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = _parse_args(argv)
+    payload_path = args.payload_opt or args.payload_path
+    output_path = args.output_opt or args.output_path
+    run_render(payload_path, output_path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
