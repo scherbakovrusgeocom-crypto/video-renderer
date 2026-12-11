@@ -460,17 +460,4 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("payload_path", nargs="?", default="work/payload.json")
     parser.add_argument("output_path", nargs="?", default="work/output.mp4")
     parser.add_argument("--payload", dest="payload_opt", default=None)
-    parser.add_argument("--output", dest="output_opt", default=None)
-    return parser.parse_args(argv)
-
-
-def main(argv: Optional[List[str]] = None) -> int:
-    args = _parse_args(argv)
-    payload_path = args.payload_opt or args.payload_path
-    output_path = args.output_opt or args.output_path
-    run_render(payload_path, output_path)
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+    parser.add
