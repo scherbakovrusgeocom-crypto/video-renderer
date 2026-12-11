@@ -39,7 +39,6 @@ def _download_file(url: str, dest_base: Path) -> Optional[Path]:
 
 def _generate_card_image(title: str, scene_idx: int, dest: Path) -> str:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    # Упрощенная генерация заглушки, если ничего не нашли
     try:
         from PIL import Image, ImageDraw, ImageFont
         img = Image.new("RGB", (1080, 1920), (30, 30, 40))
@@ -54,21 +53,21 @@ def _generate_card_image(title: str, scene_idx: int, dest: Path) -> str:
     return str(dest)
 
 def _generate_pruna_video(prompt: str, out_path: str) -> Optional[str]:
-    """Генерирует видео через PrunaAI (асинхронно)."""
     if not RANVIK_API_KEY: return None
     url = f"{RANVIK_BASE_URL}/videos/generations"
     headers = {"Authorization": f"Bearer {RANVIK_API_KEY}", "Content-Type": "application/json"}
+    # draft: True делает генерацию в 4 раза дешевле
     payload = {
         "model": "prunaai-p-video-0",
         "positivePrompt": prompt,
         "resolution": "720p",
         "duration": 5,
-        "fps": 24
+        "fps": 24,
+        "settings": {"draft": True}
     }
     
     try:
-        # 1. Отправляем задачу
-        logger.info(f"Requesting PrunaAI video for: {prompt[:40]}...")
+        logger.info(f"Requesting PrunaAI video (draft) for: {prompt[:40]}...")
         resp = requests.post(url, headers=headers, json=payload, timeout=30)
         if resp.status_code not in (200, 202):
             logger.warning(f"PrunaAI error {resp.status_code}: {resp.text[:200]}")
@@ -77,9 +76,8 @@ def _generate_pruna_video(prompt: str, out_path: str) -> Optional[str]:
         task_id = resp.json().get("id")
         if not task_id: return None
         
-        # 2. Опрашиваем статус
         status_url = f"{RANVIK_BASE_URL}/tasks/{task_id}"
-        for _ in range(40): # Ждем до 200 секунд
+        for _ in range(40):
             time.sleep(5)
             poll_resp = requests.get(status_url, headers=headers, timeout=15)
             if poll_resp.status_code != 200: continue
@@ -95,7 +93,6 @@ def _generate_pruna_video(prompt: str, out_path: str) -> Optional[str]:
             elif status == "failed":
                 logger.warning("PrunaAI video generation failed.")
                 break
-                
     except Exception as exc:
         logger.warning(f"PrunaAI request failed: {exc}")
     return None
@@ -105,7 +102,7 @@ def fetch_scene_media(scene: Any, scene_idx: int, work_dir: str) -> Optional[str
     base_dir.mkdir(parents=True, exist_ok=True)
     scene_dict = scene if isinstance(scene, dict) else {"caption": str(scene)}
 
-    # 1. Если есть готовое фото/видео (URL) - используем его
+    # 1. Сначала проверяем, есть ли готовое фото/видео
     candidate = scene_dict.get("media_path") or scene_dict.get("image_path") or scene_dict.get("url")
     if isinstance(candidate, str) and candidate.strip():
         src = candidate.strip()
@@ -118,16 +115,15 @@ def fetch_scene_media(scene: Any, scene_idx: int, work_dir: str) -> Optional[str
             downloaded = _download_file(src, base_dir / f"scene_{scene_idx + 1:02d}")
             if downloaded is not None: return str(downloaded)
 
-    # 2. Если нужно сгенерировать видео (по роли сцены или флагу)
+    # 2. Генерируем видео ТОЛЬКО для важных сцен (hook, climax, finale)
     role = scene_dict.get("role", "")
     visual_prompt = scene_dict.get("visual_prompt", "")
     
-    # Генерируем видео только для важных сцен (hook, climax), чтобы сэкономить бюджет
-    if role in ("hook", "climax") and visual_prompt:
+    if role in ("hook", "climax", "finale") and visual_prompt:
         video_path = base_dir / f"pruna_{scene_idx + 1:02d}.mp4"
         generated_video = _generate_pruna_video(visual_prompt, str(video_path))
         if generated_video: return generated_video
 
-    # 3. Иначе генерируем картинку-заглушку (с эффектом Кена Бернса в рендере)
+    # 3. Для остальных сцен - картинка-заглушка (с зумом в рендере)
     card_path = base_dir / f"card_{scene_idx + 1:02d}.jpg"
     return _generate_card_image(visual_prompt or "Сцена", scene_idx, card_path)
