@@ -58,8 +58,17 @@ def _find_callable(mod: Any, names: List[str]) -> Optional[Callable[..., Any]]:
     return None
 
 
-def measure_media_duration(path: str, fallback: float = 0.0) -> float:
-    if not path or not os.path.exists(path):
+def get_audio_duration_sec(audio_path: str, fallback: float = 0.0) -> float:
+    fn = _find_callable(MOD_VOICE, ["get_audio_duration_sec", "get_audio_duration", "probe_duration"])
+    if fn and audio_path:
+        try:
+            val = fn(audio_path)
+            if isinstance(val, (int, float)) and val > 0:
+                return float(val)
+        except Exception:
+            pass
+
+    if not audio_path or not os.path.exists(audio_path):
         return float(fallback)
     try:
         res = subprocess.run(
@@ -71,7 +80,7 @@ def measure_media_duration(path: str, fallback: float = 0.0) -> float:
                 "format=duration",
                 "-of",
                 "default=noprint_wrappers=1:nokey=1",
-                path,
+                audio_path,
             ],
             capture_output=True,
             text=True,
@@ -82,7 +91,7 @@ def measure_media_duration(path: str, fallback: float = 0.0) -> float:
             if val > 0:
                 return val
     except Exception as exc:
-        logger.warning("ffprobe duration check failed for %s: %s", path, exc)
+        logger.warning("ffprobe duration check failed for %s: %s", audio_path, exc)
     return float(fallback)
 
 
@@ -112,14 +121,14 @@ def make_silent_audio(out_path: str, duration_sec: float = 4.0) -> str:
     return out_path
 
 
-def build_voice_track(text: str, out_path: str, min_duration_sec: float = 3.5) -> Tuple[str, float, str]:
+def synthesize_voiceover(text: str, out_path: str, min_duration_sec: float = 3.5) -> Tuple[str, float, str]:
     fn = _find_callable(MOD_VOICE, ["synthesize_voiceover", "generate_voiceover", "text_to_speech"])
     if fn:
         try:
             result = fn(text, out_path, min_duration_sec=min_duration_sec)
             if isinstance(result, tuple) and len(result) >= 2:
                 p = str(result[0] or out_path)
-                dur = measure_media_duration(p, float(result[1] or min_duration_sec))
+                dur = get_audio_duration_sec(p, float(result[1] or min_duration_sec))
                 eng = str(result[2]) if len(result) > 2 else "voice_module"
                 if os.path.exists(p) and os.path.getsize(p) > 100:
                     return p, dur, eng
@@ -127,10 +136,10 @@ def build_voice_track(text: str, out_path: str, min_duration_sec: float = 3.5) -
             logger.warning("Voice module call failed, using silent fallback: %s", exc)
 
     make_silent_audio(out_path, duration_sec=max(float(min_duration_sec), 4.0))
-    return out_path, measure_media_duration(out_path, max(float(min_duration_sec), 4.0)), "silent_fallback"
+    return out_path, get_audio_duration_sec(out_path, max(float(min_duration_sec), 4.0)), "silent_fallback"
 
 
-def format_caption(text: str, max_chars: int = 24, max_lines: int = 2) -> str:
+def wrap_subtitle_lines(text: str, max_chars: int = 24, max_lines: int = 2) -> str:
     fn = _find_callable(MOD_VOICE, ["wrap_subtitle_lines", "format_subtitles", "wrap_lines"])
     if fn:
         try:
@@ -158,7 +167,7 @@ def format_caption(text: str, max_chars: int = 24, max_lines: int = 2) -> str:
     return "\n".join(lines[:max_lines])
 
 
-def fetch_media_for_scene(scene: Dict[str, Any], idx: int, work_dir: Path) -> str:
+def fetch_scene_media(scene: Dict[str, Any], idx: int, work_dir: Path) -> str:
     fn = _find_callable(MOD_MEDIA, ["fetch_scene_media", "get_scene_media", "resolve_scene_media"])
     if fn:
         try:
@@ -237,7 +246,7 @@ def _build_vf(subtitle_text: str, is_video: bool, include_subs: bool = True) -> 
     return ",".join(parts)
 
 
-def _render_scene_clip(
+def _render_single_scene(
     scene_idx: int,
     media_path: str,
     voice_path: str,
@@ -329,7 +338,7 @@ def _concat_clips(clips: List[Path], out_video: Path) -> Path:
     return out_video
 
 
-def _finalize_with_audio(concat_video: Path, voice_tracks: List[Path], final_out: Path, work_dir: Path) -> Path:
+def _mix_final_audio(concat_video: Path, voice_tracks: List[Path], final_out: Path, work_dir: Path) -> Path:
     if not voice_tracks:
         shutil.copy2(concat_video, final_out)
         return final_out
@@ -467,13 +476,13 @@ def run_render(payload_path: str, output_path: str) -> str:
             or "Продолжаем обзор"
         )
         cap_txt = str(scene.get("caption") or scene.get("title") or voice_txt)
-        sub_txt = format_caption(cap_txt)
+        sub_txt = wrap_subtitle_lines(cap_txt)
 
         voice_file = work_dir / f"voice_{idx + 1:02d}.m4a"
-        actual_voice, v_dur, engine = build_voice_track(voice_txt, str(voice_file), min_duration_sec=3.5)
+        actual_voice, v_dur, engine = synthesize_voiceover(voice_txt, str(voice_file), min_duration_sec=3.5)
         logger.info("Scene %d voice via %s (%.2fs)", idx + 1, engine, v_dur)
 
-        media_file = fetch_media_for_scene(scene, idx, work_dir)
+        media_file = fetch_scene_media(scene, idx, work_dir)
         prepared.append(
             {
                 "media_path": media_file,
@@ -488,7 +497,7 @@ def run_render(payload_path: str, output_path: str) -> str:
     voice_tracks: List[Path] = []
 
     for idx, item in enumerate(prepared):
-        clip = _render_scene_clip(
+        clip = _render_single_scene(
             scene_idx=idx,
             media_path=item["media_path"],
             voice_path=item["voice_path"],
@@ -504,14 +513,14 @@ def run_render(payload_path: str, output_path: str) -> str:
 
     out_file = Path(output_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    _finalize_with_audio(concat_video, voice_tracks, out_file, work_dir)
+    _mix_final_audio(concat_video, voice_tracks, out_file, work_dir)
 
     mirror_file = Path("output/final_9x16.mp4")
     mirror_file.parent.mkdir(parents=True, exist_ok=True)
     if out_file.resolve() != mirror_file.resolve():
         shutil.copy2(out_file, mirror_file)
 
-    final_dur = measure_media_duration(str(out_file), 0.0)
+    final_dur = get_audio_duration_sec(str(out_file), 0.0)
     logger.info("Render finished: %s (%.2fs)", out_file, final_dur)
     return str(out_file)
 
