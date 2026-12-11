@@ -35,11 +35,15 @@ def _load_local_module(filename: str, module_name: str):
     if not spec or not spec.loader:
         return None
     mod = importlib.util.module_from_spec(spec)
+    # КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ: регистрируем модуль в sys.modules
+    sys.modules[module_name] = mod
     try:
         spec.loader.exec_module(mod)
         return mod
     except Exception as exc:
         logger.warning("Failed to load %s: %s", filename, exc)
+        # Удаляем модуль из sys.modules при ошибке, чтобы не было "полу-инициализированных" состояний
+        sys.modules.pop(module_name, None)
         return None
 
 
