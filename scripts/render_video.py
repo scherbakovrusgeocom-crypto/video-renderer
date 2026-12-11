@@ -155,26 +155,16 @@ def _mix_final_audio(concat_video: Path, voice_tracks: List[Path], final_out: Pa
     if mix_fn:
         mixed_target = work_dir / "mixed_audio.m4a"
         
-        # 1. Генерируем музыку
+        # Генерируем ТОЛЬКО музыку (без SFX)
         music_path = None
         fetch_music_fn = _find_callable(MOD_AUDIO_FETCH, ["generate_music"])
         if fetch_music_fn:
             mood = payload.get("music_mood") or "cinematic ambient background"
             music_path = fetch_music_fn(mood, str(work_dir / "generated_music.mp3"))
         
-        # 2. Генерируем SFX для первой сцены (для примера)
-        sfx_paths = []
-        fetch_sfx_fn = _find_callable(MOD_AUDIO_FETCH, ["generate_sfx"])
-        if fetch_sfx_fn:
-            scenes = payload.get("scenes", [])
-            if scenes and isinstance(scenes[0], dict):
-                sfx_prompt = scenes[0].get("sound") or scenes[0].get("ambience_prompt")
-                if sfx_prompt:
-                    sfx_file = fetch_sfx_fn(sfx_prompt, str(work_dir / "sfx_1.mp3"))
-                    if sfx_file: sfx_paths.append(sfx_file)
-
         try:
-            mixed = mix_fn(str(combined_voice), str(mixed_target), music_path=music_path, sfx_paths=sfx_paths)
+            # Передаем пустой список sfx_paths, чтобы mixer не пытался ничего искать
+            mixed = mix_fn(str(combined_voice), str(mixed_target), music_path=music_path, sfx_paths=[])
             if mixed and os.path.exists(str(mixed)) and os.path.getsize(str(mixed)) > 500: audio_input = Path(str(mixed))
         except Exception as exc: logger.warning("Audio mixer skipped: %s", exc)
 
