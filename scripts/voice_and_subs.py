@@ -13,6 +13,7 @@ logger = logging.getLogger("voice_and_subs")
 
 RANVIK_API_KEY = os.environ.get("RANVIK_API_KEY", "")
 RANVIK_BASE_URL = "https://api.ranvik.ru/v1"
+# Голос по умолчанию. Для русского языка можно попробовать: 98655a12fa944e26b274c535e5e03842, b347db033a6549378b48d00acb0d06cd
 FISH_VOICE_ID = os.environ.get("FISH_VOICE_ID", "b347db033a6549378b48d00acb0d06cd")
 
 def clean_spoken_text(raw_text: str) -> str:
@@ -33,8 +34,7 @@ def get_audio_duration_sec(audio_path: str) -> float:
     try:
         res = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", audio_path], capture_output=True, text=True, timeout=15)
         if res.returncode == 0 and res.stdout.strip(): return max(0.1, float(res.stdout.strip()))
-    except Exception as exc:
-        logger.warning("ffprobe failed: %s", exc)
+    except Exception: pass
     return 0.0
 
 def get_audio_duration(path: str, fallback: float = 6.0) -> float:
@@ -62,7 +62,6 @@ def _synth_fish_audio(text: str, out_path: str, voice_id: str) -> bool:
         logger.warning("Fish Audio request failed: %s", exc)
         return False
 
-# (Fallback edge-tts функции оставляем без изменений для надежности)
 async def _synth_edge_tts_async(text: str, out_path: str, voices: List[str], rate: str) -> bool:
     try: import edge_tts
     except ImportError: return False
