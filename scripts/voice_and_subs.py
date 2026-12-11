@@ -11,7 +11,6 @@ logger = logging.getLogger("voice_and_subs")
 
 
 def clean_spoken_text(raw_text: str) -> str:
-    """Очищает текст озвучки и титров от разметки, JSON и служебных ключей."""
     if not raw_text:
         return ""
     text = str(raw_text)
@@ -32,7 +31,6 @@ def clean_spoken_text(raw_text: str) -> str:
 
 
 def get_audio_duration_sec(audio_path: str) -> float:
-    """Возвращает длительность аудио- или видеофайла в секундах через ffprobe."""
     if not audio_path or not os.path.exists(audio_path):
         return 0.0
     try:
@@ -59,13 +57,11 @@ def get_audio_duration_sec(audio_path: str) -> float:
 
 
 def get_audio_duration(path: str, fallback: float = 6.0) -> float:
-    """Совместимость по имени функции длительности."""
     dur = get_audio_duration_sec(path)
     return dur if dur > 0 else float(fallback)
 
 
 def _make_silent_wav(out_path: str, duration_sec: float = 4.0) -> str:
-    """Создаёт тихий WAV-файл как крайний резерв."""
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         "ffmpeg",
@@ -101,7 +97,7 @@ def _normalize_rate(rate: str) -> str:
 
 async def _synth_edge_tts_async(text: str, out_path: str, voices: List[str], rate: str) -> bool:
     try:
-        import edge_tts  # type: ignore
+        import edge_tts
     except ImportError:
         logger.warning("edge-tts package is not installed")
         return False
@@ -136,7 +132,7 @@ def _synth_edge_tts(text: str, out_path: str, voices: List[str], rate: str = "+0
 
 def _synth_gtts(text: str, out_path: str, lang: str = "ru") -> bool:
     try:
-        from gtts import gTTS  # type: ignore
+        from gtts import gTTS
 
         tts = gTTS(text=text, lang=lang, slow=False)
         tts.save(out_path)
@@ -153,7 +149,6 @@ def synthesize_voiceover(
     voices: Optional[List[str]] = None,
     rate: str = "+0%",
 ) -> Tuple[str, float, str]:
-    """Генерирует озвучку сцены и возвращает (путь_к_файлу, длительность_сек, движок)."""
     cleaned = clean_spoken_text(text) or "Продолжаем обзор"
     voice_list = voices or [
         os.environ.get("EDGE_TTS_VOICE", "ru-RU-DmitryNeural"),
@@ -177,7 +172,6 @@ def synthesize_voiceover(
 
 
 def wrap_subtitle_lines(text: str, max_chars_per_line: int = 24, max_lines: int = 2) -> str:
-    """Форматирует титры в короткие читаемые строки без склеек и лишних символов."""
     cleaned = clean_spoken_text(text).upper()
     if not cleaned:
         return ""
