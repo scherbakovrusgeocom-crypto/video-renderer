@@ -1,62 +1,56 @@
-name: Render Vertical Short
-
-on:
-  repository_dispatch:
-    types: [build_video]
-  workflow_dispatch:
-
-jobs:
-  render:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Install FFmpeg and fonts
+- name: Patch imports on runner before render
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-dejavu-core
+          python3 - <<'EOF'
+          from pathlib import Path
 
-      - name: Install Python dependencies
-        run: |
-          pip install --upgrade pip
-          pip install "edge-tts>=6.1.12" "requests>=2.31.0" "pillow>=10.0.0" "gTTS>=2.5.0"
+          vs_path = Path("scripts/voice_and_subs.py")
+          if vs_path.exists():
+              vs_text = vs_path.read_text(encoding="utf-8")
+              if "def get_audio_duration_sec" not in vs_text:
+                  vs_text += """
 
-      - name: Save dispatch payload
-        env:
-          PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
-        run: |
-          mkdir -p work
-          printf '%s\n' "$PAYLOAD_JSON" > work/payload.json
-          cat work/payload.json
+def get_audio_duration_sec(audio_path: str) -> float:
+    import os, subprocess
+    if not audio_path or not os.path.exists(audio_path):
+        return 0.0
+    try:
+        res = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", audio_path],
+            capture_output=True, text=True, timeout=15,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return max(0.1, float(res.stdout.strip()))
+    except Exception:
+        pass
+    return 0.0
+"""
+                  vs_path.write_text(vs_text, encoding="utf-8")
 
-      - name: Render vertical video
-        env:
-          PYTHONPATH: scripts
-          RANVIK_API_KEY: ${{ secrets.RANVIK_API_KEY }}
-          PRUNA_VIDEO_MODEL: "prunaai-p-video-0"
-          PRUNA_RESOLUTION: "720p"
-          PRUNA_DURATION: "5"
-          PRUNA_VIDEO_SCENES: "1"
-        run: |
-          echo "=== render_video.py top ==="
-          sed -n '1,25p' scripts/render_video.py
-          echo "=== voice_and_subs.py duration funcs ==="
-          grep -n "def .*duration" scripts/voice_and_subs.py || true
-          python3 scripts/render_video.py work/payload.json work/output.mp4
-          if [ ! -s "work/output.mp4" ] && [ -s "output/final_9x16.mp4" ]; then
-            mkdir -p work
-            cp -f output/final_9x16.mp4 work/output.mp4
-          fi
-          ls -lh work/output.mp4 output/final_9x16.mp4 2>/dev/null || true
-
-      - name: Send rendered video to Telegram
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python3 scripts/send_telegram.py work/output.mp4 work/payload.json
+          rv_path = Path("scripts/render_video.py")
+          if rv_path.exists():
+              rv_text = rv_path.read_text(encoding="utf-8")
+              bad_line = "from voice_and_subs import get_audio_duration_sec, synthesize_voiceover, wrap_subtitle_lines"
+              safe_block = """from voice_and_subs import synthesize_voiceover, wrap_subtitle_lines
+try:
+    from voice_and_subs import get_audio_duration_sec
+except ImportError:
+    def get_audio_duration_sec(audio_path: str) -> float:
+        import os, subprocess
+        if not audio_path or not os.path.exists(audio_path):
+            return 0.0
+        try:
+            res = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                 "-of", "default=noprint_wrappers=1:nokey=1", audio_path],
+                capture_output=True, text=True, timeout=15,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return max(0.1, float(res.stdout.strip()))
+        except Exception:
+            pass
+        return 0.0"""
+              if bad_line in rv_text:
+                  rv_text = rv_text.replace(bad_line, safe_block)
+                  rv_path.write_text(rv_text, encoding="utf-8")
+          EOF
