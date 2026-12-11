@@ -1,4 +1,5 @@
 import argparse
+import importlib.util
 import json
 import logging
 import os
@@ -15,86 +16,6 @@ if str(SCRIPTS_DIR) not in sys.path:
 from audio_mixer import mix_voice_and_music
 from media_fetcher import fetch_scene_media
 
-try:
-    from voice_and_subs import synthesize_voiceover, wrap_subtitle_lines
-except ImportError:
-    def synthesize_voiceover(
-        text: str,
-        out_path: str,
-        min_duration_sec: float = 3.5,
-        voices: Optional[List[str]] = None,
-        rate: str = "+0%",
-    ):
-        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-        dur = max(float(min_duration_sec), 4.0)
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "anullsrc=r=44100:cl=mono",
-                "-t",
-                f"{dur:.2f}",
-                "-c:a",
-                "pcm_s16le",
-                out_path,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        return out_path, dur, "silence_fallback"
-
-    def wrap_subtitle_lines(text: str, max_chars_per_line: int = 24, max_lines: int = 2) -> str:
-        words = str(text or "").upper().split()
-        lines: List[str] = []
-        cur = ""
-        for w in words:
-            cand = f"{cur} {w}".strip() if cur else w
-            if len(cand) <= max_chars_per_line:
-                cur = cand
-            else:
-                if cur:
-                    lines.append(cur)
-                cur = w
-                if len(lines) >= max_lines:
-                    break
-        if cur and len(lines) < max_lines:
-            lines.append(cur)
-        return "\n".join(lines[:max_lines])
-
-
-try:
-    from voice_and_subs import get_audio_duration_sec
-except ImportError:
-    def get_audio_duration_sec(audio_path: str) -> float:
-        if not audio_path or not os.path.exists(audio_path):
-            return 0.0
-        try:
-            res = subprocess.run(
-                [
-                    "ffprobe",
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "format=duration",
-                    "-of",
-                    "default=noprint_wrappers=1:nokey=1",
-                    audio_path,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                return max(0.1, float(res.stdout.strip()))
-        except Exception:
-            pass
-        return 0.0
-
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -106,6 +27,134 @@ HEIGHT = 1920
 FPS = 30
 MIN_TOTAL_SEC = 42.0
 MAX_TOTAL_SEC = 58.0
+
+
+def _load_voice_module():
+    path = SCRIPTS_DIR / "voice_and_subs.py"
+    if not path.exists():
+        return None
+    spec = importlib.util.spec_from_file_location("voice_and_subs", str(path))
+    if not spec or not spec.loader:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception as exc:
+        logger.warning("Failed to load voice_and_subs.py dynamically: %s", exc)
+        return None
+
+
+_VS = _load_voice_module()
+
+
+def _probe_duration_ffprobe(audio_path: str) -> float:
+    if not audio_path or not os.path.exists(audio_path):
+        return 0.0
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                audio_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return max(0.1, float(res.stdout.strip()))
+    except Exception:
+        pass
+    return 0.0
+
+
+def get_audio_duration_sec(audio_path: str) -> float:
+    for fn_name in ("get_audio_duration_sec", "get_audio_duration", "probe_duration"):
+        fn = getattr(_VS, fn_name, None) if _VS else None
+        if callable(fn):
+            try:
+                val = fn(audio_path)
+                if isinstance(val, (int, float)) and val > 0:
+                    return float(val)
+            except TypeError:
+                try:
+                    val = fn(audio_path, 0.0)
+                    if isinstance(val, (int, float)) and val > 0:
+                        return float(val)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+    return _probe_duration_ffprobe(audio_path)
+
+
+def synthesize_voiceover(
+    text: str,
+    out_path: str,
+    min_duration_sec: float = 3.5,
+    voices: Optional[List[str]] = None,
+    rate: str = "+0%",
+):
+    fn = getattr(_VS, "synthesize_voiceover", None) if _VS else None
+    if callable(fn):
+        try:
+            return fn(text, out_path, min_duration_sec=min_duration_sec, voices=voices, rate=rate)
+        except Exception as exc:
+            logger.warning("synthesize_voiceover fallback to silence: %s", exc)
+
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    dur = max(float(min_duration_sec), 4.0)
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=44100:cl=mono",
+            "-t",
+            f"{dur:.2f}",
+            "-c:a",
+            "pcm_s16le",
+            out_path,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    return out_path, dur, "silence_fallback"
+
+
+def wrap_subtitle_lines(text: str, max_chars_per_line: int = 24, max_lines: int = 2) -> str:
+    fn = getattr(_VS, "wrap_subtitle_lines", None) if _VS else None
+    if callable(fn):
+        try:
+            return fn(text, max_chars_per_line=max_chars_per_line, max_lines=max_lines)
+        except Exception:
+            pass
+
+    words = str(text or "").upper().split()
+    lines: List[str] = []
+    cur = ""
+    for w in words:
+        cand = f"{cur} {w}".strip() if cur else w
+        if len(cand) <= max_chars_per_line:
+            cur = cand
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+            if len(lines) >= max_lines:
+                break
+    if cur and len(lines) < max_lines:
+        lines.append(cur)
+    return "\n".join(lines[:max_lines])
 
 
 def _escape_drawtext(text: str) -> str:
@@ -459,24 +508,3 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-
-git rev-parse --abbrev-ref HEAD; git rev-parse --short HEAD
-sed -n '1,20p' scripts/render_video.py
-python3 -c '
-from pathlib import Path
-p = Path("scripts/render_video.py")
-s = p.read_text(encoding="utf-8")
-old = "from voice_and_subs import get_audio_duration_sec, synthesize_voiceover, wrap_subtitle_lines"
-new = """from voice_and_subs import synthesize_voiceover, wrap_subtitle_lines
-try:
-    from voice_and_subs import get_audio_duration_sec
-except ImportError:
-    def get_audio_duration_sec(audio_path: str) -> float:
-        import os, subprocess
-        if not audio_path or not os.path.exists(audio_path): return 0.0
-        r = subprocess.run(["ffprobe","-v","error","-show_entries","format=duration","-of","default=noprint_wrappers=1:nokey=1", audio_path], capture_output=True, text=True, timeout=15)
-        return max(0.1, float(r.stdout.strip())) if r.returncode == 0 and r.stdout.strip() else 0.0"""
-if old in s:
-    p.write_text(s.replace(old, new, 1), encoding="utf-8")
-    print("PATCHED render_video.py")
-'
