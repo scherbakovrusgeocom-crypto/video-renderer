@@ -66,47 +66,33 @@ except ImportError:
         return "\n".join(lines[:max_lines])
 
 
-def _probe_via_ffprobe(audio_path: str) -> float:
-    if not audio_path or not os.path.exists(audio_path):
+try:
+    from voice_and_subs import get_audio_duration_sec
+except ImportError:
+    def get_audio_duration_sec(audio_path: str) -> float:
+        if not audio_path or not os.path.exists(audio_path):
+            return 0.0
+        try:
+            res = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    audio_path,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return max(0.1, float(res.stdout.strip()))
+        except Exception:
+            pass
         return 0.0
-    try:
-        res = subprocess.run(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-                audio_path,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            return max(0.1, float(res.stdout.strip()))
-    except Exception:
-        pass
-    return 0.0
-
-
-def get_audio_duration_sec(audio_path: str) -> float:
-    if not audio_path or not os.path.exists(audio_path):
-        return 0.0
-    try:
-        import voice_and_subs as vs
-
-        for fn_name in ("get_audio_duration_sec", "get_audio_duration", "probe_duration"):
-            fn = getattr(vs, fn_name, None)
-            if callable(fn):
-                val = fn(audio_path)
-                if isinstance(val, (int, float)) and val > 0:
-                    return float(val)
-    except Exception:
-        pass
-    return _probe_via_ffprobe(audio_path)
 
 
 logging.basicConfig(
