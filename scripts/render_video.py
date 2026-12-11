@@ -459,3 +459,24 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+git rev-parse --abbrev-ref HEAD; git rev-parse --short HEAD
+sed -n '1,20p' scripts/render_video.py
+python3 -c '
+from pathlib import Path
+p = Path("scripts/render_video.py")
+s = p.read_text(encoding="utf-8")
+old = "from voice_and_subs import get_audio_duration_sec, synthesize_voiceover, wrap_subtitle_lines"
+new = """from voice_and_subs import synthesize_voiceover, wrap_subtitle_lines
+try:
+    from voice_and_subs import get_audio_duration_sec
+except ImportError:
+    def get_audio_duration_sec(audio_path: str) -> float:
+        import os, subprocess
+        if not audio_path or not os.path.exists(audio_path): return 0.0
+        r = subprocess.run(["ffprobe","-v","error","-show_entries","format=duration","-of","default=noprint_wrappers=1:nokey=1", audio_path], capture_output=True, text=True, timeout=15)
+        return max(0.1, float(r.stdout.strip())) if r.returncode == 0 and r.stdout.strip() else 0.0"""
+if old in s:
+    p.write_text(s.replace(old, new, 1), encoding="utf-8")
+    print("PATCHED render_video.py")
+'
