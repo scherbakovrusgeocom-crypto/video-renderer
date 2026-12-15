@@ -1,376 +1,688 @@
+import base64
 import hashlib
 import json
-import logging
+import math
 import os
 import re
+import subprocess
 import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-logger = logging.getLogger("media_fetcher")
 
-WIDTH = 1080
-HEIGHT = 1920
-VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv")
-IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+DEFAULT_WIDTH = 1080
+DEFAULT_HEIGHT = 1920
+DEFAULT_FPS = 24
 
-ANTI_ANIME_SUFFIX = (
-    ", candid realistic photography, natural lighting, authentic texture, "
-    "no anime, no manga, no cartoon, no illustration, no 3d render, no text in image"
+RANVIK_BASE_URL = os.getenv("RANVIK_BASE_URL", "https://api.ranvik.ru/v1").rstrip("/")
+RANVIK_MODEL = os.getenv("RANVIK_VIDEO_MODEL", "prunaai-p-video-0")
+MAX_PRUNA_VIDEO_SCENES = int(os.getenv("PRUNA_VIDEO_SCENES", "2"))
+PRUNA_RESOLUTION = os.getenv("PRUNA_RESOLUTION", "720p")
+PRUNA_DRAFT = os.getenv("PRUNA_DRAFT", "true").lower() in ("1", "true", "yes", "on")
+PRUNA_POLL_INTERVAL_SEC = float(os.getenv("PRUNA_POLL_INTERVAL_SEC", "4.0"))
+PRUNA_MAX_WAIT_SEC = float(os.getenv("PRUNA_MAX_WAIT_SEC", "180.0"))
+
+ANTI_ARTIFACT_SUFFIX = (
+    "photorealistic live-action photography, natural lighting, genuine textures, "
+    "uncluttered composition, no text, no subtitles, no captions, no watermark, "
+    "no logo, no anime, no cartoon, no 3d render, no distorted limbs, no empty solid background"
 )
 
-ACTION_VIDEO_SUFFIX = (
-    ", dynamic action shot, smooth camera movement, dramatic natural lighting, "
-    "photorealistic, no anime, no cartoon, no text in image"
-)
+
+def log(msg: str) -> None:
+    ts = time.strftime("%H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
 
 
-def _http_get_bytes(url: str, timeout: int = 30) -> Optional[bytes]:
-    if not url or not url.startswith(("http://", "https://")):
-        return None
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; VideoRenderer/1.0)"}
+def run_cmd(cmd: List[str], check: bool = True) -> subprocess.CompletedProcess:
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if check and proc.returncode != 0:
+        raise RuntimeError(
+            f"Команда завершилась с кодом {proc.returncode}: {' '.join(cmd)}\n"
+            f"STDERR: {proc.stderr[-1200:]}"
+        )
+    return proc
+
+
+def get_media_duration(path: Path) -> float:
+    if not path.exists() or path.stat().st_size == 0:
+        return 0.0
+    proc = run_cmd(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(path),
+        ],
+        check=False,
+    )
     try:
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = resp.read()
-            if data and len(data) > 500:
-                return data
-    except Exception as exc:
-        logger.warning("HTTP GET failed for %s: %s", url, exc)
-    return None
-
-
-def _normalize_drive_url(url: str) -> str:
-    s = (url or "").strip()
-    if not s:
-        return ""
-    m_file = re.search(r"drive\.google\.com/file/d/([A-Za-z0-9_-]+)", s)
-    if m_file:
-        return f"https://drive.google.com/uc?export=download&id={m_file.group(1)}"
-    m_open = re.search(r"[?&]id=([A-Za-z0-9_-]+)", s)
-    if "drive.google.com" in s and m_open:
-        return f"https://drive.google.com/uc?export=download&id={m_open.group(1)}"
-    return s
-
-
-def _download_media_file(url: str, dest_base: Path, default_ext: str = ".jpg") -> Optional[Path]:
-    clean_url = _normalize_drive_url(url)
-    if not clean_url:
-        return None
-    parsed_ext = Path(urllib.parse.urlparse(clean_url).path).suffix.lower()
-    ext = parsed_ext if parsed_ext in (VIDEO_EXTS + IMAGE_EXTS) else default_ext
-    dest = dest_base.with_suffix(ext)
-    if dest.exists() and dest.stat().st_size > 500:
-        return dest
-    data = _http_get_bytes(clean_url, timeout=40)
-    if not data or len(data) <= 500:
-        return None
-    if data[:15].lower().startswith((b"<!doctype html", b"<html")):
-        return None
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(data)
-    return dest
-
-
-def _extract_media_urls(scene: Dict[str, Any], payload: Optional[Dict[str, Any]] = None) -> List[str]:
-    urls: List[str] = []
-    for key in ("media_urls", "photo_urls", "image_urls", "photos", "images"):
-        val = scene.get(key)
-        if isinstance(val, list):
-            for u in val:
-                if isinstance(u, str) and u.strip():
-                    urls.append(u.strip())
-        elif isinstance(val, str) and val.strip():
-            for part in re.split(r"[\s,;|\n]+", val.strip()):
-                if part.startswith(("http://", "https://")):
-                    urls.append(part)
-    for single_key in ("media_url", "image_url", "photo_url", "video_url"):
-        v = scene.get(single_key)
-        if isinstance(v, str) and v.strip().startswith(("http://", "https://")):
-            urls.append(v.strip())
-
-    if not urls and isinstance(payload, dict):
-        p_list = payload.get("media_urls")
-        if isinstance(p_list, list):
-            for u in p_list:
-                if isinstance(u, str) and u.strip().startswith(("http://", "https://")):
-                    urls.append(u.strip())
-    return urls
-
-
-def _build_scene_visual_prompt(scene: Dict[str, Any], visual_anchor: str = "", for_video: bool = False) -> str:
-    base = str(
-        scene.get("visual_prompt")
-        or scene.get("prompt")
-        or scene.get("caption")
-        or scene.get("voiceover")
-        or "Realistic outdoor scene"
-    ).strip()
-
-    # Убираем случайные упоминания аниме/мультяшности и нормализуем длину
-    base = re.sub(r"\b(anime|manga|cartoon|illustration|cel[- ]shaded)\b", "realistic", base, flags=re.IGNORECASE)
-    base = re.sub(r"\s+", " ", base).strip()
-
-    anchor = str(visual_anchor or "").strip()
-    if anchor and anchor.lower() not in base.lower():
-        combined = f"{anchor}. {base}"
-    else:
-        combined = base
-
-    suffix = ACTION_VIDEO_SUFFIX if for_video else ANTI_ANIME_SUFFIX
-    if "no anime" not in combined.lower():
-        combined = combined + suffix
-    return combined[:950]
-
-
-def _generate_pruna_video_clip(
-    prompt: str,
-    out_base: Path,
-    frame_image_url: str = "",
-) -> Optional[Path]:
-    api_key = (os.getenv("RANVIK_API_KEY") or "").strip()
-    if not api_key:
-        return None
-
-    base_url = (os.getenv("RANVIK_BASE_URL") or "https://api.ranvik.ru/v1").rstrip("/")
-    model = (os.getenv("PRUNA_VIDEO_MODEL") or "prunaai-p-video-0").strip()
-    resolution = (os.getenv("PRUNA_RESOLUTION") or "720p").strip()
-    try:
-        duration = int(float(os.getenv("PRUNA_DURATION", "5")))
+        val = float((proc.stdout or "").strip())
+        return val if math.isfinite(val) and val > 0 else 0.0
     except ValueError:
-        duration = 5
-    duration = max(3, min(duration, 10))
-
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-
-    inputs: Dict[str, Any] = {}
-    if frame_image_url and frame_image_url.startswith(("http://", "https://")):
-        inputs["frameImages"] = [_normalize_drive_url(frame_image_url)]
-
-    body: Dict[str, Any] = {
-        "model": model,
-        "positivePrompt": prompt,
-        "aspectRatio": "9:16",
-        "resolution": resolution,
-        "duration": duration,
-        "fps": 24,
-        "outputFormat": "MP4",
-        "settings": {
-            "audio": False,
-            "draft": resolution.lower().endswith("draft"),
-        },
-    }
-    if inputs:
-        body["inputs"] = inputs
-
-    create_endpoints = [
-        f"{base_url}/videos/generations",
-        f"{base_url}/tasks",
-    ]
-    task_id = ""
-    direct_video_url = ""
-
-    for ep in create_endpoints:
-        try:
-            req = urllib.request.Request(
-                ep,
-                data=json.dumps(body).encode("utf-8"),
-                headers=headers,
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=35) as resp:
-                raw = resp.read().decode("utf-8", errors="ignore")
-                data = json.loads(raw) if raw else {}
-                task_id = str(
-                    data.get("id")
-                    or data.get("task_id")
-                    or (data.get("data") or {}).get("id")
-                    or ""
-                ).strip()
-                direct_video_url = str(
-                    data.get("video_url")
-                    or data.get("url")
-                    or data.get("output_url")
-                    or ""
-                ).strip()
-                if task_id or direct_video_url:
-                    break
-        except Exception as exc:
-            logger.warning("Pruna video create failed on %s: %s", ep, exc)
-
-    if direct_video_url:
-        return _download_media_file(direct_video_url, out_base, default_ext=".mp4")
-
-    if not task_id:
-        return None
-
-    poll_endpoints = [
-        f"{base_url}/tasks/{task_id}",
-        f"{base_url}/videos/generations/{task_id}",
-    ]
-    deadline = time.time() + 140.0
-    while time.time() < deadline:
-        time.sleep(4.0)
-        for pep in poll_endpoints:
-            try:
-                req = urllib.request.Request(pep, headers=headers, method="GET")
-                with urllib.request.urlopen(req, timeout=25) as resp:
-                    raw = resp.read().decode("utf-8", errors="ignore")
-                    st_data = json.loads(raw) if raw else {}
-            except Exception:
-                continue
-
-            status = str(
-                st_data.get("status")
-                or (st_data.get("data") or {}).get("status")
-                or ""
-            ).lower()
-
-            vid_url = ""
-            for k in ("video_url", "output_url", "url", "result_url"):
-                val = st_data.get(k) or (st_data.get("data") or {}).get(k)
-                if isinstance(val, str) and val.startswith(("http://", "https://")):
-                    vid_url = val
-                    break
-            if not vid_url:
-                outputs = st_data.get("outputs") or (st_data.get("data") or {}).get("outputs")
-                if isinstance(outputs, list) and outputs:
-                    first_out = outputs[0]
-                    if isinstance(first_out, str) and first_out.startswith(("http://", "https://")):
-                        vid_url = first_out
-                    elif isinstance(first_out, dict):
-                        cand = first_out.get("url") or first_out.get("video_url") or ""
-                        if isinstance(cand, str) and cand.startswith(("http://", "https://")):
-                            vid_url = cand
-
-            if vid_url:
-                return _download_media_file(vid_url, out_base, default_ext=".mp4")
-            if status in ("failed", "error", "cancelled", "canceled"):
-                logger.warning("Pruna video task %s ended with status=%s", task_id, status)
-                return None
-
-    logger.warning("Pruna video task %s timed out", task_id)
-    return None
+        return 0.0
 
 
-def _generate_realistic_image(prompt: str, out_base: Path) -> Optional[Path]:
-    seed = int(hashlib.md5(prompt.encode("utf-8")).hexdigest()[:8], 16) % 1000000
-    encoded = urllib.parse.quote(prompt[:600])
-    urls = [
-        f"https://image.pollinations.ai/prompt/{encoded}?width={WIDTH}&height={HEIGHT}&seed={seed}&nologo=true",
-    ]
-    for u in urls:
-        dl = _download_media_file(u, out_base, default_ext=".jpg")
-        if dl and dl.exists() and dl.stat().st_size > 1500:
-            return dl
-    return None
+def is_valid_image_file(img_path: Path) -> bool:
+    if not img_path.exists() or img_path.stat().st_size < 400:
+        return False
+    proc = run_cmd(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0:s=x",
+            str(img_path),
+        ],
+        check=False,
+    )
+    out = (proc.stdout or "").strip()
+    m = re.match(r"^(\d+)x(\d+)$", out)
+    if not m:
+        return False
+    w, h = int(m.group(1)), int(m.group(2))
+    return w >= 64 and h >= 64
 
 
-def _create_fallback_photo(out_path: Path, scene_idx: int) -> Path:
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    palette = ["#1d2b36", "#23303d", "#1a252f", "#273542"]
-    color = palette[scene_idx % len(palette)]
+def is_valid_video_file(vid_path: Path) -> bool:
+    if not vid_path.exists() or vid_path.stat().st_size < 1000:
+        return False
+    dur = get_media_duration(vid_path)
+    if dur < 0.4:
+        return False
+    proc = run_cmd(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0:s=x",
+            str(vid_path),
+        ],
+        check=False,
+    )
+    out = (proc.stdout or "").strip()
+    m = re.match(r"^(\d+)x(\d+)$", out)
+    if not m:
+        return False
+    w, h = int(m.group(1)), int(m.group(2))
+    return w >= 128 and h >= 128
+
+
+def is_frame_flat_or_empty(media_path: Path) -> bool:
+    """
+    Проверяет кадр/клип через signalstats: если кадр почти однотонный/пустой
+    (крайне низкая цветовая/яркостная вариативность), возвращает True.
+    """
+    if not media_path.exists() or media_path.stat().st_size == 0:
+        return True
+    proc = run_cmd(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(media_path),
+            "-frames:v",
+            "1",
+            "-vf",
+            "signalstats,metadata=print:file=-",
+            "-f",
+            "null",
+            "-",
+        ],
+        check=False,
+    )
+    txt = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    m_sat = re.search(r"lavfi\.signalstats\.SATAVG=([0-9.]+)", txt)
+    m_ydif = re.search(r"lavfi\.signalstats\.YDIF=([0-9.]+)", txt)
     try:
-        from PIL import Image, ImageDraw
-
-        img = Image.new("RGB", (WIDTH, HEIGHT), color=color)
-        draw = ImageDraw.Draw(img)
-        draw.rectangle([0, int(HEIGHT * 0.62), WIDTH, HEIGHT], fill="#141e26")
-        img.save(out_path, format="JPEG", quality=88)
-        if out_path.exists() and out_path.stat().st_size > 500:
-            return out_path
-    except Exception:
+        sat_avg = float(m_sat.group(1)) if m_sat else 50.0
+        ydif = float(m_ydif.group(1)) if m_ydif else 10.0
+        if sat_avg < 1.2 and ydif < 0.8:
+            return True
+    except ValueError:
         pass
+    return False
 
-    import subprocess
 
-    subprocess.run(
+def build_safe_visual_prompt(
+    scene: Dict[str, Any],
+    visual_anchor: str = "",
+    subject_lock: str = "",
+) -> str:
+    """Формирует чистый реалистичный промпт без артефактов, текста и посторонних тем."""
+    vp = str(scene.get("visual_prompt") or scene.get("prompt") or "").strip()
+    if not vp:
+        vo = str(scene.get("voiceover") or scene.get("caption") or "").strip()
+        vp = visual_anchor or f"Realistic outdoor fishing scene, {vo}"
+
+    parts: List[str] = [vp]
+    if visual_anchor and visual_anchor.lower() not in vp.lower():
+        parts.append(visual_anchor)
+    if subject_lock and subject_lock.lower() not in vp.lower():
+        parts.append(f"Consistent main subject: {subject_lock}")
+    parts.append(ANTI_ARTIFACT_SUFFIX)
+
+    prompt = ", ".join(p.strip() for p in parts if p and p.strip())
+    if len(prompt) > 1950:
+        prompt = prompt[:1947] + "..."
+    return prompt
+
+
+def create_textured_fallback_image(
+    scene: Dict[str, Any],
+    out_img: Path,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+) -> Path:
+    """
+    Создаёт реалистичный градиентно-фактурный кадр (никогда не однотонный прямоугольник)
+    на случай отсутствия исходного фото или сетевого сбоя.
+    """
+    out_img.parent.mkdir(parents=True, exist_ok=True)
+    role = str(scene.get("role") or "development").strip().lower()
+    if role in ("hook", "climax"):
+        top_c, bot_c = "0x1c2e3a", "0x0d171f"
+    elif role in ("pause", "resolution"):
+        top_c, bot_c = "0x152232", "0x080f17"
+    else:
+        top_c, bot_c = "0x24332b", "0x101814"
+
+    vf = (
+        f"color=c={top_c}:s={width}x{height}:r=1[top];"
+        f"color=c={bot_c}:s={width}x{height}:r=1[bot];"
+        "geq=r='128+24*sin(X/85)*cos(Y/115)':g='128+20*cos(X/105+Y/90)':b='128+26*sin(Y/135)'[tex];"
+        "[top][bot]blend=all_expr='A*(Y/H)+B*(1-(Y/H))'[grad];"
+        "[grad][tex]blend=all_mode=overlay:all_opacity=0.24,format=yuv420p"
+    )
+    run_cmd(
         [
             "ffmpeg",
             "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            f"color=c={color}:s={WIDTH}x{HEIGHT}:d=1",
+            "-filter_complex",
+            vf,
             "-frames:v",
             "1",
-            str(out_path),
+            str(out_img),
         ],
-        capture_output=True,
-        text=True,
-        timeout=20,
+        check=True,
     )
-    return out_path
+    return out_img
 
 
-def fetch_scene_media(
+def prepare_source_image(
     scene: Dict[str, Any],
-    scene_index: int,
-    work_dir: Any,
-    payload: Optional[Dict[str, Any]] = None,
-    ai_video_used: Optional[int] = None,
-) -> str:
+    work_dir: Path,
+    pool_images: List[Path],
+    default_source_image: Optional[str] = None,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+) -> Path:
     """
-    Возвращает путь к локальному медиафайлу (.mp4 или .jpg/.png) для сцены.
-    По умолчанию допускает до 5 AI-видео отрезков на ролик (PRUNA_VIDEO_SCENES=5).
+    Готовит базовый кадр под сцену:
+    - берёт source_image сцены или default_source_image (локальный файл или URL);
+    - либо подхватывает проверенный кадр из пула сцен;
+    - либо строит текстурный градиентный резерв;
+    - кадрирует с лёгким кропом (1.06x) без полей и краевых водяных знаков.
     """
-    wdir = Path(work_dir)
-    media_dir = wdir / "media"
-    media_dir.mkdir(parents=True, exist_ok=True)
-    idx_num = scene_index + 1
-    out_base = media_dir / f"scene_{idx_num:02d}"
+    sc_num = int(scene.get("scene_number") or 1)
+    images_dir = work_dir / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+    out_img = images_dir / f"scene_{sc_num:02d}_base.png"
 
-    # 1. Сначала используем явно переданные фото/видео из задачи или списка media_urls
-    explicit_urls = _extract_media_urls(scene, payload=payload)
-    if explicit_urls:
-        chosen_url = explicit_urls[scene_index % len(explicit_urls)]
-        dl_explicit = _download_media_file(chosen_url, out_base, default_ext=".jpg")
-        if dl_explicit and dl_explicit.exists() and dl_explicit.stat().st_size > 500:
-            return str(dl_explicit)
+    raw_src = scene.get("source_image") or scene.get("image_path") or scene.get("image_url") or default_source_image
+    chosen_src: Optional[Path] = None
+
+    if isinstance(raw_src, str) and raw_src.strip():
+        s = raw_src.strip()
+        local_p = Path(s)
+        if local_p.exists() and local_p.is_file() and is_valid_image_file(local_p):
+            chosen_src = local_p
+        elif s.startswith("http://") or s.startswith("https://"):
+            digest = hashlib.sha256(s.encode("utf-8")).hexdigest()[:10]
+            ext = Path(urllib.parse.urlparse(s).path).suffix.lower() or ".jpg"
+            dl_path = images_dir / f"src_{sc_num:02d}_{digest}{ext}"
+            try:
+                req = urllib.request.Request(
+                    s,
+                    headers={"User-Agent": "SkladMuzhikaMediaFetcher/3.0"},
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    dl_path.write_bytes(resp.read())
+                if is_valid_image_file(dl_path):
+                    chosen_src = dl_path
+                else:
+                    dl_path.unlink(missing_ok=True)
+            except Exception as exc:
+                log(f"Не удалось загрузить фото по URL для сцены {sc_num}: {exc}")
+                dl_path.unlink(missing_ok=True)
+
+    if chosen_src is None and pool_images:
+        for offset in range(len(pool_images)):
+            cand = pool_images[(sc_num - 1 + offset) % len(pool_images)]
+            if is_valid_image_file(cand):
+                chosen_src = cand
+                break
+
+    if chosen_src is None:
+        fb_raw = images_dir / f"fallback_{sc_num:02d}.png"
+        chosen_src = create_textured_fallback_image(scene, fb_raw, width=width, height=height)
+
+    crop_w = int(round(width * 1.06))
+    crop_h = int(round(height * 1.06))
+    vf = (
+        f"scale={crop_w}:{crop_h}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height},"
+        "format=yuv420p"
+    )
+    run_cmd(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(chosen_src),
+            "-vf",
+            vf,
+            "-frames:v",
+            "1",
+            str(out_img),
+        ],
+        check=True,
+    )
+
+    if is_frame_flat_or_empty(out_img):
+        fb_raw = images_dir / f"fallback_clean_{sc_num:02d}.png"
+        create_textured_fallback_image(scene, fb_raw, width=width, height=height)
+        run_cmd(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(fb_raw),
+                "-vf",
+                vf,
+                "-frames:v",
+                "1",
+                str(out_img),
+            ],
+            check=True,
+        )
+
+    return out_img
+
+
+def file_to_data_uri(img_path: Path) -> str:
+    ext = img_path.suffix.lower()
+    mime = "image/png" if ext == ".png" else "image/jpeg"
+    b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def animate_photo_with_pruna(
+    scene: Dict[str, Any],
+    base_img: Path,
+    duration_sec: float,
+    out_mp4: Path,
+    api_key: str,
+    visual_anchor: str = "",
+    subject_lock: str = "",
+    resolution: str = PRUNA_RESOLUTION,
+    draft: bool = PRUNA_DRAFT,
+    fps: int = DEFAULT_FPS,
+    base_url: str = RANVIK_BASE_URL,
+    model: str = RANVIK_MODEL,
+    poll_interval_sec: float = PRUNA_POLL_INTERVAL_SEC,
+    max_wait_sec: float = PRUNA_MAX_WAIT_SEC,
+) -> bool:
+    """
+    Оживляет фото через Ranvik API (модель prunaai-p-video-0, image-to-video
+    через inputs.frameImages, settings.audio=False) с кэшированием по хэшу запроса.
+    """
+    if not api_key or not api_key.strip():
+        return False
+
+    dur_int = max(1, min(10, int(round(float(duration_sec)))))
+    res_preset = resolution if resolution in ("720p", "1080p") else "720p"
+    fps_val = 48 if int(fps) == 48 else 24
+    prompt = build_safe_visual_prompt(scene, visual_anchor=visual_anchor, subject_lock=subject_lock)
+
+    img_sha = hashlib.sha256(base_img.read_bytes()).hexdigest()[:16]
+    cache_key = hashlib.sha256(
+        f"{model}|{res_preset}|{dur_int}|{fps_val}|{draft}|{prompt}|{img_sha}".encode("utf-8")
+    ).hexdigest()[:16]
+
+    cache_dir = out_mp4.parent / "pruna_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached_mp4 = cache_dir / f"{cache_key}.mp4"
+
+    if is_valid_video_file(cached_mp4):
+        out_mp4.parent.mkdir(parents=True, exist_ok=True)
+        out_mp4.write_bytes(cached_mp4.read_bytes())
+        log(f"Использован кэш {model} для сцены {scene.get('scene_number')}: {cached_mp4.name}")
+        return True
+
+    data_uri = file_to_data_uri(base_img)
+    body = {
+        "model": model,
+        "positivePrompt": prompt,
+        "resolution": res_preset,
+        "duration": dur_int,
+        "fps": fps_val,
+        "numberResults": 1,
+        "outputFormat": "MP4",
+        "outputQuality": 92,
+        "inputs": {
+            "frameImages": [data_uri],
+        },
+        "settings": {
+            "audio": False,
+            "draft": bool(draft),
+            "promptUpsampling": True,
+        },
+        "safety": {
+            "checkContent": False,
+            "mode": "none",
+        },
+    }
+
+    create_url = f"{base_url.rstrip('/')}/videos/generations"
+    headers = {
+        "Authorization": f"Bearer {api_key.strip()}",
+        "Content-Type": "application/json",
+        "User-Agent": "SkladMuzhikaMediaFetcher/3.0",
+    }
 
     try:
-        max_ai_videos = int(os.getenv("PRUNA_VIDEO_SCENES", "5"))
-    except ValueError:
-        max_ai_videos = 5
-    max_ai_videos = max(0, min(max_ai_videos, 8))
+        req = urllib.request.Request(
+            create_url,
+            data=json.dumps(body).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            resp_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        log(f"Ranvik POST ошибка (сцена {scene.get('scene_number')}): {exc}")
+        return False
 
-    visual_anchor = str((payload or {}).get("visual_anchor") or "").strip()
-    wants_video = str(scene.get("media_type") or "").strip().lower() == "video"
-    within_video_quota = (ai_video_used is None) or (ai_video_used < max_ai_videos)
+    task_id = resp_data.get("id") or (resp_data.get("data") or {}).get("id")
+    if not task_id:
+        log(f"Ranvik не вернул task_id (сцена {scene.get('scene_number')}): {resp_data}")
+        return False
 
-    # 2. Генерируем экшн-видео через prunaai-p-video-0 в пределах лимита (до 5 сцен)
-    if (wants_video or idx_num <= max_ai_videos) and within_video_quota and max_ai_videos > 0:
-        vid_prompt = _build_scene_visual_prompt(scene, visual_anchor=visual_anchor, for_video=True)
-        clip = _generate_pruna_video_clip(vid_prompt, out_base)
-        if clip and clip.exists() and clip.stat().st_size > 1000:
-            return str(clip)
+    log(
+        f"Ranvik задача {task_id} запущена (сцена {scene.get('scene_number')}, "
+        f"{dur_int}с, {res_preset}, draft={bool(draft)})."
+    )
 
-    # 3. Для остальных сцен (или при откате видеогенератора) делаем реалистичное фото без аниме
-    img_prompt = _build_scene_visual_prompt(scene, visual_anchor=visual_anchor, for_video=False)
-    img = _generate_realistic_image(img_prompt, out_base)
-    if img and img.exists() and img.stat().st_size > 1000:
-        return str(img)
+    poll_url = f"{base_url.rstrip('/')}/tasks/{urllib.parse.quote(str(task_id))}"
+    deadline = time.monotonic() + float(max_wait_sec)
+    video_url: Optional[str] = None
 
-    fb = _create_fallback_photo(out_base.with_suffix(".jpg"), scene_index)
-    return str(fb)
+    while time.monotonic() < deadline:
+        time.sleep(max(1.0, float(poll_interval_sec)))
+        try:
+            g_req = urllib.request.Request(poll_url, headers=headers, method="GET")
+            with urllib.request.urlopen(g_req, timeout=20) as g_resp:
+                st_data = json.loads(g_resp.read().decode("utf-8", errors="replace"))
+        except Exception as exc:
+            log(f"Ошибка опроса задачи {task_id}: {exc}")
+            continue
+
+        status = str(st_data.get("status") or "").strip().lower()
+        if status in ("completed", "succeeded", "success"):
+            items = st_data.get("data") or st_data.get("output") or []
+            if isinstance(items, dict):
+                items = [items]
+            if isinstance(items, list) and items:
+                first = items[0]
+                if isinstance(first, dict):
+                    video_url = first.get("url") or first.get("video_url")
+                elif isinstance(first, str):
+                    video_url = first
+            break
+        if status in ("failed", "canceled", "cancelled", "error"):
+            log(f"Задача {task_id} завершилась со статусом {status}: {st_data.get('error')}")
+            return False
+
+    if not video_url:
+        log(f"Задача {task_id} не завершилась за {max_wait_sec:.0f}с или не вернула URL.")
+        return False
+
+    try:
+        dl_req = urllib.request.Request(
+            video_url,
+            headers={"User-Agent": "SkladMuzhikaMediaFetcher/3.0"},
+        )
+        with urllib.request.urlopen(dl_req, timeout=45) as d_resp:
+            data = d_resp.read()
+        out_mp4.parent.mkdir(parents=True, exist_ok=True)
+        out_mp4.write_bytes(data)
+        if not is_valid_video_file(out_mp4):
+            out_mp4.unlink(missing_ok=True)
+            return False
+        cached_mp4.write_bytes(data)
+        return True
+    except Exception as exc:
+        log(f"Ошибка скачивания видео для сцены {scene.get('scene_number')}: {exc}")
+        out_mp4.unlink(missing_ok=True)
+        return False
 
 
-def prepare_scene_assets(
+def render_motion_photo_clip(
+    base_img: Path,
+    duration_sec: float,
+    scene_idx: int,
+    out_mp4: Path,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+    fps: int = DEFAULT_FPS,
+) -> Path:
+    """Создаёт плавный клип из фото с живым движением камеры (без статичного зависания)."""
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    dur = max(1.0, float(duration_sec))
+    frames = max(int(fps), int(round(dur * fps)))
+
+    if scene_idx % 2 == 0:
+        z_expr = f"1.0+0.08*(on/{max(1, frames)})"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "ih/2-(ih/zoom/2)"
+    else:
+        z_expr = "1.06"
+        x_expr = f"(iw-iw/zoom)*(0.5+0.25*sin(2*PI*on/{max(1, frames)}))"
+        y_expr = f"(ih-ih/zoom)*(0.5+0.20*cos(2*PI*on/{max(1, frames)}))"
+
+    up_w = width * 2
+    up_h = height * 2
+    vf = (
+        f"scale={up_w}:{up_h}:force_original_aspect_ratio=increase,"
+        f"crop={up_w}:{up_h},"
+        f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={frames}:s={width}x{height}:fps={fps},"
+        "format=yuv420p"
+    )
+    run_cmd(
+        [
+            "ffmpeg",
+            "-y",
+            "-loop",
+            "1",
+            "-i",
+            str(base_img),
+            "-vf",
+            vf,
+            "-t",
+            f"{dur:.3f}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+            "-an",
+            str(out_mp4),
+        ],
+        check=True,
+    )
+    return out_mp4
+
+
+def normalize_animated_clip(
+    raw_video: Path,
+    target_dur: float,
+    out_mp4: Path,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+    fps: int = DEFAULT_FPS,
+) -> Path:
+    """Нормализует видеоклип (включая ответ prunaai-p-video-0) под 1080x1920 @ 24fps."""
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    dur = max(1.0, float(target_dur))
+    src_dur = get_media_duration(raw_video)
+    extra_args: List[str] = []
+    if 0.1 < src_dur < dur:
+        extra_args = ["-stream_loop", "-1"]
+
+    vf = (
+        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height},"
+        f"fps={fps},format=yuv420p"
+    )
+    run_cmd(
+        [
+            "ffmpeg",
+            "-y",
+            *extra_args,
+            "-i",
+            str(raw_video),
+            "-vf",
+            vf,
+            "-t",
+            f"{dur:.3f}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+            "-an",
+            str(out_mp4),
+        ],
+        check=True,
+    )
+    return out_mp4
+
+
+def fetch_scene_clips(
     scenes: List[Dict[str, Any]],
-    work_dir: Any,
-    payload: Optional[Dict[str, Any]] = None,
-) -> List[str]:
-    """Подготавливает медиафайлы для всех сцен с учётом лимита AI-видео (до 5 сцен)."""
-    paths: List[str] = []
-    ai_video_count = 0
-    for idx, sc in enumerate(scenes or []):
-        p = fetch_scene_media(sc, idx, work_dir, payload=payload, ai_video_used=ai_video_count)
-        if str(p).lower().endswith(VIDEO_EXTS):
-            ai_video_count += 1
-        paths.append(p)
-    return paths
+    scene_durations: List[float],
+    work_dir: Path,
+    api_key: str = "",
+    visual_anchor: str = "",
+    subject_lock: str = "",
+    default_source_image: Optional[str] = None,
+    max_video_scenes: int = MAX_PRUNA_VIDEO_SCENES,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+    fps: int = DEFAULT_FPS,
+) -> Tuple[List[Path], int]:
+    """
+    Подготавливает визуальные клипы для всех сцен:
+    оживляет через prunaai-p-video-0 до max_video_scenes сцен с media_type=="video",
+    остальные сцены ведёт плавным движением фото с защитой от пустых кадров.
+    Возвращает (список_клипов, сколько_сцен_оживлено_через_pruna).
+    """
+    clips_dir = work_dir / "scene_clips"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+
+    pool_images: List[Path] = []
+    clips: List[Path] = []
+    pruna_used = 0
+    limit = max(0, int(max_video_scenes))
+
+    for idx, sc in enumerate(scenes):
+        sc_num = int(sc.get("scene_number") or (idx + 1))
+        dur = float(scene_durations[idx]) if idx < len(scene_durations) else float(sc.get("duration_sec") or 6.0)
+        media_type = str(sc.get("media_type") or "photo").strip().lower()
+
+        base_img = prepare_source_image(
+            scene=sc,
+            work_dir=work_dir,
+            pool_images=pool_images,
+            default_source_image=default_source_image,
+            width=width,
+            height=height,
+        )
+        pool_images.append(base_img)
+
+        out_clip = clips_dir / f"clip_{sc_num:02d}.mp4"
+        animated_ok = False
+
+        if media_type == "video" and pruna_used < limit and bool((api_key or "").strip()):
+            raw_pruna = clips_dir / f"pruna_{sc_num:02d}_raw.mp4"
+            if animate_photo_with_pruna(
+                scene=sc,
+                base_img=base_img,
+                duration_sec=dur,
+                out_mp4=raw_pruna,
+                api_key=api_key,
+                visual_anchor=visual_anchor,
+                subject_lock=subject_lock,
+                width=width,
+                height=height,
+                fps=fps,
+            ):
+                normalize_animated_clip(
+                    raw_video=raw_pruna,
+                    target_dur=dur,
+                    out_mp4=out_clip,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                )
+                if not is_frame_flat_or_empty(out_clip):
+                    pruna_used += 1
+                    animated_ok = True
+                else:
+                    log(f"Клип pruna для сцены {sc_num} оказался пустым/плоским — откатываем на движение фото.")
+
+        if not animated_ok:
+            render_motion_photo_clip(
+                base_img=base_img,
+                duration_sec=dur,
+                scene_idx=idx,
+                out_mp4=out_clip,
+                width=width,
+                height=height,
+                fps=fps,
+            )
+
+        clips.append(out_clip)
+
+    return clips, pruna_used
