@@ -11,10 +11,10 @@ import requests
 
 logger = logging.getLogger("voice_and_subs")
 
-RANVIK_API_KEY = os.environ.get("RANVIK_API_KEY", "")
-RANVIK_BASE_URL = "https://api.ranvik.ru/v1"
-USE_FISH_AUDIO = os.environ.get("USE_FISH_AUDIO", "0").strip() == "1"
-FISH_VOICE_ID = os.environ.get("FISH_VOICE_ID", "98655a12fa944e26b274c535e5e03842")
+RANVIK_API_KEY = os.environ.get("RANVIK_API_KEY", "").strip()
+RANVIK_BASE_URL = os.environ.get("RANVIK_BASE_URL", "https://api.ranvik.ru/v1").rstrip("/")
+USE_FISH_AUDIO = os.environ.get("USE_FISH_AUDIO", "0").strip().lower() in {"1", "true", "yes"}
+FISH_VOICE_ID = os.environ.get("FISH_VOICE_ID", "98655a12fa944e26b274c535e5e03842").strip()
 
 
 def clean_spoken_text(raw_text: str) -> str:
@@ -66,7 +66,7 @@ def get_audio_duration_sec(audio_path: str) -> float:
 
 
 def get_audio_duration(path: str, fallback: float = 6.0) -> float:
-    """Совместимость по имени функции длительности."""
+    """Совместимый алиас по имени функции длительности."""
     dur = get_audio_duration_sec(path)
     return dur if dur > 0 else float(fallback)
 
@@ -82,12 +82,13 @@ def _make_silent_wav(out_path: str, duration_sec: float = 4.0) -> str:
             "-i",
             "anullsrc=r=44100:cl=mono",
             "-t",
-            f"{max(0.5, duration_sec):.2f}",
+            f"{max(0.5, float(duration_sec)):.2f}",
             "-c:a",
             "pcm_s16le",
             out_path,
         ],
         capture_output=True,
+        text=True,
         timeout=20,
     )
     return out_path
@@ -189,7 +190,6 @@ def synthesize_voiceover(
     cleaned = clean_spoken_text(text) or "Продолжаем обзор"
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
 
-    # По умолчанию используем чистый русский голос edge-tts без акцента
     voice_list = voices or [
         os.environ.get("EDGE_TTS_VOICE", "ru-RU-DmitryNeural"),
         "ru-RU-SvetlanaNeural",
@@ -301,9 +301,9 @@ def write_ass_subtitles(
         if not ass_text:
             continue
 
-        start_str = _format_ass_time(start_sec)
-        end_str = _format_ass_time(end_sec)
-        events.append(f"Dialogue: 0,{start_str},{end_str},Default,,0,0,0,,{ass_text}")
+        events.append(
+            f"Dialogue: 0,{_format_ass_time(start_sec)},{_format_ass_time(end_sec)},Default,,0,0,0,,{ass_text}"
+        )
 
     out_ass_path.write_text(header + "\n".join(events) + ("\n" if events else ""), encoding="utf-8")
     return out_ass_path
