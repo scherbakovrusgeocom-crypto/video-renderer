@@ -526,8 +526,17 @@ def _mix_final_audio_track(
 
 def _extract_scenes_from_payload(payload: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]:
     root = payload
-    if isinstance(root.get("client_payload"), dict):
-        root = root["client_payload"]
+    while isinstance(root.get("client_payload"), (dict, str)):
+        cp = root["client_payload"]
+        if isinstance(cp, str):
+            try:
+                cp = json.loads(cp)
+            except Exception:
+                break
+        if isinstance(cp, dict):
+            root = cp
+        else:
+            break
 
     scenario_raw = root.get("scenario")
     if isinstance(scenario_raw, str) and scenario_raw.strip():
@@ -612,9 +621,22 @@ def render_pipeline(payload_path: Path, out_path: Path) -> Path:
     if not raw_text:
         raise ValueError("Payload file is empty")
 
-    loaded = json.loads(raw_text)
+    loaded: Any = json.loads(raw_text)
+    while isinstance(loaded, str) and loaded.strip():
+        try:
+            loaded = json.loads(loaded)
+        except Exception:
+            break
+
+    if isinstance(loaded, list):
+        first_dict = next((x for x in loaded if isinstance(x, dict)), None)
+        if first_dict is not None:
+            loaded = first_dict
+        else:
+            loaded = {"scenes": loaded}
+
     if not isinstance(loaded, dict):
-        raise ValueError("Payload JSON must be an object")
+        raise ValueError(f"Payload JSON must be an object, got {type(loaded).__name__}")
 
     payload, _scenario, scenes = _extract_scenes_from_payload(loaded)
     if not scenes:
