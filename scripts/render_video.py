@@ -255,9 +255,15 @@ def _build_scene_vf(caption_wrapped: str, is_video: bool, duration_sec: float, s
         ]
     else:
         if scene_idx % 2 == 0:
-            motion = f"zoompan=z='min(zoom+0.0012,1.25)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames_needed}:s={WIDTH}x{HEIGHT}:fps={FPS}"
+            motion = (
+                f"zoompan=z='min(zoom+0.0012,1.25)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"d={frames_needed}:s={WIDTH}x{HEIGHT}:fps={FPS}"
+            )
         else:
-            motion = f"zoompan=z='1.15':x='(iw-iw/zoom)*(0.5+0.35*on/{max(1, frames_needed)})':y='ih/2-(ih/zoom/2)':d={frames_needed}:s={WIDTH}x{HEIGHT}:fps={FPS}"
+            motion = (
+                f"zoompan=z='1.15':x='(iw-iw/zoom)*(0.5+0.35*on/{max(1, frames_needed)})':y='ih/2-(ih/zoom/2)':"
+                f"d={frames_needed}:s={WIDTH}x{HEIGHT}:fps={FPS}"
+            )
         base_filters = [
             f"scale={WIDTH * 2}:{HEIGHT * 2}:force_original_aspect_ratio=increase",
             motion,
@@ -347,7 +353,6 @@ def _concat_clips_with_transitions(clip_paths: List[Path], out_concat: Path) -> 
     durations = [_probe_duration(str(p), fallback=5.0) for p in clip_paths]
     min_dur = min(durations) if durations else 5.0
 
-    # Используем плавный xfade/acrossfade только если каждая сцена заметно длиннее перехода
     if min_dur > 2.2:
         try:
             inputs: List[str] = []
@@ -519,17 +524,103 @@ def _mix_final_audio_track(
     return raw_voice
 
 
+def _extract_scenes_from_payload(payload: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]:
+    root = payload
+    if isinstance(root.get("client_payload"), dict):
+        root = root["client_payload"]
+
+    scenario_raw = root.get("scenario")
+    if isinstance(scenario_raw, str) and scenario_raw.strip():
+        try:
+            parsed_sc = json.loads(scenario_raw)
+            if isinstance(parsed_sc, dict):
+                scenario_raw = parsed_sc
+        except Exception:
+            pass
+    scenario: Dict[str, Any] = scenario_raw if isinstance(scenario_raw, dict) else {}
+
+    raw_scenes: Any = root.get("scenes")
+    if isinstance(raw_scenes, str) and raw_scenes.strip():
+        try:
+            raw_scenes = json.loads(raw_scenes)
+        except Exception:
+            raw_scenes = []
+
+    if not isinstance(raw_scenes, list) or not raw_scenes:
+        sc_scenes: Any = scenario.get("scenes")
+        if isinstance(sc_scenes, str) and sc_scenes.strip():
+            try:
+                sc_scenes = json.loads(sc_scenes)
+            except Exception:
+                sc_scenes = []
+        if isinstance(sc_scenes, list) and sc_scenes:
+            raw_scenes = sc_scenes
+
+    scenes: List[Dict[str, Any]] = []
+    if isinstance(raw_scenes, list):
+        for i, item in enumerate(raw_scenes):
+            if isinstance(item, dict):
+                scenes.append(item)
+            elif isinstance(item, str) and item.strip():
+                scenes.append(
+                    {
+                        "scene_number": i + 1,
+                        "voiceover": item.strip(),
+                        "caption": item.strip(),
+                        "duration_sec": 6.0,
+                    }
+                )
+
+    if not scenes:
+        fallback_txt = " ".join(
+            str(x).strip()
+            for x in (
+                scenario.get("hook"),
+                scenario.get("body"),
+                scenario.get("cta"),
+                root.get("hook_text"),
+                root.get("source_input"),
+                root.get("title"),
+                root.get("voiceover"),
+            )
+            if x and str(x).strip()
+        ).strip()
+        if fallback_txt:
+            parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", fallback_txt) if p.strip()] or [fallback_txt]
+            for i, p in enumerate(parts[:6]):
+                scenes.append(
+                    {
+                        "scene_number": i + 1,
+                        "voiceover": p,
+                        "caption": p,
+                        "duration_sec": 6.0,
+                    }
+                )
+
+    if not root.get("mode") and scenario.get("mode"):
+        root["mode"] = scenario["mode"]
+    if not root.get("ambience_prompt") and scenario.get("ambience_prompt"):
+        root["ambience_prompt"] = scenario["ambience_prompt"]
+    if not root.get("music_mood") and scenario.get("music_mood"):
+        root["music_mood"] = scenario["music_mood"]
+
+    return root, scenario, scenes
+
+
 def render_pipeline(payload_path: Path, out_path: Path) -> Path:
-    raw_text = payload_path.read_text(encoding="utf-8")
-    payload = json.loads(raw_text)
-    if not isinstance(payload, dict):
+    raw_text = payload_path.read_text(encoding="utf-8", errors="ignore").strip()
+    if not raw_text:
+        raise ValueError("Payload file is empty")
+
+    loaded = json.loads(raw_text)
+    if not isinstance(loaded, dict):
         raise ValueError("Payload JSON must be an object")
 
-    mode = str(payload.get("mode") or "promo_link")
-    scenes = payload.get("scenes") or []
-    if not isinstance(scenes, list) or not scenes:
+    payload, _scenario, scenes = _extract_scenes_from_payload(loaded)
+    if not scenes:
         raise ValueError("Payload has no scenes to render")
 
+    mode = str(payload.get("mode") or "promo_link")
     work_dir = out_path.parent
     scenes_dir = work_dir / "scenes_build"
     scenes_dir.mkdir(parents=True, exist_ok=True)
@@ -547,11 +638,18 @@ def render_pipeline(payload_path: Path, out_path: Path) -> Path:
     for idx, raw_scene in enumerate(scenes):
         sc = raw_scene if isinstance(raw_scene, dict) else {}
         sc_num = idx + 1
-        target_dur = float(sc.get("duration_sec") or 6.0)
+        target_dur = float(sc.get("duration_sec") or sc.get("duration") or 6.0)
         target_dur = max(3.0, min(target_dur, 15.0))
 
-        voice_text = str(sc.get("voiceover") or sc.get("caption") or payload.get("title") or "Склад Мужика")
-        caption_src = str(sc.get("caption") or sc.get("voiceover") or "")
+        voice_text = str(
+            sc.get("voiceover")
+            or sc.get("narration")
+            or sc.get("text")
+            or sc.get("caption")
+            or payload.get("title")
+            or "Склад Мужика"
+        )
+        caption_src = str(sc.get("caption") or sc.get("subtitle") or voice_text or "")
         caption_wrapped = _wrap_caption(caption_src)
 
         voice_wav = scenes_dir / f"voice_{sc_num:02d}.wav"
