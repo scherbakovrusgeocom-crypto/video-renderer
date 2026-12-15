@@ -1,98 +1,51 @@
 import asyncio
-import concurrent.futures
-import logging
+import math
 import os
 import re
 import subprocess
+import sys
+import tempfile
+import time
 from pathlib import Path
-from typing import List, Optional, Tuple
-
-logger = logging.getLogger("voice_and_subs")
+from typing import Any, Dict, List, Optional, Tuple
 
 
-def clean_spoken_text(raw_text: str) -> str:
-    """Очищает текст озвучки от служебных ключей, спецсимволов и переносов строк."""
-    if not raw_text:
-        return ""
-    text = str(raw_text)
-    text = re.sub(r"\[[^\]]*\]", " ", text)
-    text = re.sub(r"\{[^}]*\}", " ", text)
-    text = re.sub(
-        r"\b(title|scene_number|scene|visual_prompt|voiceover|caption|hook|cta)\s*[:=]\s*",
-        " ",
-        text,
-        flags=re.IGNORECASE,
+DEFAULT_VOICE = "ru-RU-DmitryNeural"
+DEFAULT_VOICE_RATE = "+0%"
+DEFAULT_VOICE_PITCH = "+0Hz"
+DEFAULT_VOICE_START_DELAY_SEC = 0.35
+
+DEFAULT_WIDTH = 1080
+DEFAULT_HEIGHT = 1920
+
+
+def log(msg: str) -> None:
+    ts = time.strftime("%H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def run_cmd(cmd: List[str], check: bool = True) -> subprocess.CompletedProcess:
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
-    text = re.sub(r"[*_`#~<>|]", " ", text)
-    text = re.sub(r"[\"«»„“”]+", " ", text)
-    text = re.sub(r"([а-яёa-z])([А-ЯЁA-Z])", r"\1 \2", text)
-    text = re.sub(r"\s*[-–—]{2,}\s*", ", ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+    if check and proc.returncode != 0:
+        raise RuntimeError(
+            f"Команда завершилась с кодом {proc.returncode}: {' '.join(cmd)}\n"
+            f"STDERR: {proc.stderr[-1200:]}"
+        )
+    return proc
 
 
-def sanitize_subtitle_text(raw_text: str) -> str:
-    """Готовит короткий чистый текст для экранного титра/субтитра."""
-    if not raw_text:
-        return ""
-    s = str(raw_text).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
-    s = re.sub(r"[*_`~<>|]", " ", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    return s
-
-
-def wrap_subtitle_lines(
-    text: str,
-    max_chars_per_line: int = 24,
-    max_lines: int = 2,
-) -> str:
-    """Разбивает текст субтитра на аккуратные строки заданной длины."""
-    cleaned = sanitize_subtitle_text(text)
-    if not cleaned:
-        return ""
-
-    words = cleaned.split(" ")
-    lines: List[str] = []
-    current = ""
-
-    for w in words:
-        if not w:
-            continue
-        candidate = (current + " " + w).strip() if current else w
-        if len(candidate) <= max_chars_per_line or not current:
-            current = candidate
-        else:
-            lines.append(current)
-            current = w
-            if len(lines) >= max_lines:
-                break
-
-    if current and len(lines) < max_lines:
-        lines.append(current)
-
-    return "\n".join(lines[:max_lines])
-
-
-def escape_drawtext(text: str) -> str:
-    """Экранирует спецсимволы для фильтра drawtext в FFmpeg."""
-    if not text:
-        return ""
-    s = str(text).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
-    s = s.replace("\\", "\\\\")
-    s = s.replace(":", "\\:")
-    s = s.replace("'", "’")
-    s = s.replace("%", "\\%")
-    s = s.replace("[", "\\[")
-    s = s.replace("]", "\\]")
-    return s
-
-
-def get_audio_duration_sec(audio_path: str) -> float:
-    """Возвращает длительность аудиофайла в секундах через ffprobe."""
-    if not audio_path or not os.path.exists(audio_path):
+def get_media_duration(path: Path) -> float:
+    if not path.exists() or path.stat().st_size == 0:
         return 0.0
-    try:
-        cmd = [
+    proc = run_cmd(
+        [
             "ffprobe",
             "-v",
             "error",
@@ -100,237 +53,358 @@ def get_audio_duration_sec(audio_path: str) -> float:
             "format=duration",
             "-of",
             "default=noprint_wrappers=1:nokey=1",
-            audio_path,
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-        if res.returncode == 0 and res.stdout.strip():
-            return max(0.1, float(res.stdout.strip()))
-    except Exception as exc:
-        logger.warning("ffprobe failed for %s: %s", audio_path, exc)
-    return 0.0
-
-
-def get_audio_duration(path: str, fallback: float = 6.0) -> float:
-    dur = get_audio_duration_sec(path)
-    return dur if dur > 0 else float(fallback)
-
-
-def probe_duration(path: str, fallback: float = 6.0) -> float:
-    return get_audio_duration(path, fallback=fallback)
-
-
-def _make_silent_wav(out_path: str, duration_sec: float = 4.0) -> str:
-    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-    dur = max(0.4, float(duration_sec))
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-f",
-        "lavfi",
-        "-i",
-        "anullsrc=r=44100:cl=mono",
-        "-t",
-        f"{dur:.2f}",
-        "-c:a",
-        "pcm_s16le",
-        str(out_path),
-    ]
-    subprocess.run(cmd, capture_output=True, text=True, timeout=20)
-    return str(out_path)
-
-
-def _normalize_rate(rate: str) -> str:
-    if not isinstance(rate, str):
-        return "+0%"
-    r = rate.strip()
-    if not r:
-        return "+0%"
-    if r.startswith(("+", "-")):
-        return r if r.endswith("%") else f"{r}%"
+            str(path),
+        ],
+        check=False,
+    )
     try:
-        val = int(float(r))
-        return f"{val:+d}%"
+        val = float((proc.stdout or "").strip())
+        return val if math.isfinite(val) and val > 0 else 0.0
     except ValueError:
-        return "+0%"
+        return 0.0
 
 
-async def _synth_edge_tts_async(text: str, out_path: str, voices: List[str], rate: str) -> bool:
+def enforce_male_voice(voice_name: Optional[str]) -> str:
+    """Гарантирует использование только мужского голоса ru-RU-DmitryNeural."""
+    candidate = (voice_name or "").strip()
+    if not candidate:
+        return DEFAULT_VOICE
+    low = candidate.lower()
+    forbidden_markers = (
+        "female",
+        "svetlana",
+        "dariya",
+        "irina",
+        "anna",
+        "elena",
+        "olga",
+        "maria",
+    )
+    if any(m in low for m in forbidden_markers):
+        return DEFAULT_VOICE
+    if candidate != DEFAULT_VOICE and low.startswith("ru-ru-"):
+        return DEFAULT_VOICE
+    return DEFAULT_VOICE
+
+
+def synthesize_tts_edge(
+    text: str,
+    out_mp3: Path,
+    voice: Optional[str] = None,
+    rate: str = DEFAULT_VOICE_RATE,
+    pitch: str = DEFAULT_VOICE_PITCH,
+) -> bool:
+    """Синтезирует речь строго голосом ru-RU-DmitryNeural через edge-tts / CLI."""
+    clean_text = re.sub(r"\s+", " ", (text or "")).strip()
+    if not clean_text:
+        return False
+
+    active_voice = enforce_male_voice(voice)
+    out_mp3.parent.mkdir(parents=True, exist_ok=True)
+
     try:
         import edge_tts
-    except ImportError:
-        logger.warning("edge-tts package is not installed")
-        return False
 
-    safe_rate = _normalize_rate(rate)
-    for voice in voices:
+        async def _run_edge() -> None:
+            communicate = edge_tts.Communicate(
+                text=clean_text,
+                voice=active_voice,
+                rate=rate,
+                pitch=pitch,
+            )
+            await communicate.save(str(out_mp3))
+
         try:
-            communicate = edge_tts.Communicate(text=text, voice=voice, rate=safe_rate)
-            await communicate.save(out_path)
-            if os.path.exists(out_path) and os.path.getsize(out_path) > 200:
-                return True
-        except Exception as exc:
-            logger.warning("edge-tts failed for voice=%s: %s", voice, exc)
-    return False
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
 
+        if loop and loop.is_running():
+            with tempfile.NamedTemporaryFile(
+                suffix=".py", delete=False, mode="w", encoding="utf-8"
+            ) as tmp_py:
+                tmp_py.write(
+                    "import asyncio, sys, edge_tts\n"
+                    "async def main():\n"
+                    "    c = edge_tts.Communicate(sys.argv[1], sys.argv[2], rate=sys.argv[3], pitch=sys.argv[4])\n"
+                    "    await c.save(sys.argv[5])\n"
+                    "asyncio.run(main())\n"
+                )
+                py_path = tmp_py.name
+            try:
+                run_cmd(
+                    [sys.executable, py_path, clean_text, active_voice, rate, pitch, str(out_mp3)],
+                    check=True,
+                )
+            finally:
+                if os.path.exists(py_path):
+                    os.remove(py_path)
+        else:
+            asyncio.run(_run_edge())
 
-def _synth_edge_tts(text: str, out_path: str, voices: List[str], rate: str = "+0%") -> bool:
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
-
-    if loop and loop.is_running():
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(
-                asyncio.run,
-                _synth_edge_tts_async(text, out_path, voices, rate),
-            ).result()
-
-    return asyncio.run(_synth_edge_tts_async(text, out_path, voices, rate))
-
-
-def _synth_gtts(text: str, out_path: str, lang: str = "ru") -> bool:
-    try:
-        from gtts import gTTS
-
-        tts = gTTS(text=text, lang=lang, slow=False)
-        tts.save(out_path)
-        return os.path.exists(out_path) and os.path.getsize(out_path) > 200
+        if out_mp3.exists() and out_mp3.stat().st_size > 200 and get_media_duration(out_mp3) > 0.1:
+            return True
     except Exception as exc:
-        logger.warning("gTTS fallback failed: %s", exc)
-        return False
+        log(f"edge_tts модуль не сработал ({exc}), пробуем CLI edge-tts...")
 
+    try:
+        run_cmd(
+            [
+                "edge-tts",
+                "--voice",
+                active_voice,
+                "--rate",
+                rate,
+                "--pitch",
+                pitch,
+                "--text",
+                clean_text,
+                "--write-media",
+                str(out_mp3),
+            ],
+            check=True,
+        )
+        if out_mp3.exists() and out_mp3.stat().st_size > 200 and get_media_duration(out_mp3) > 0.1:
+            return True
+    except Exception as exc:
+        log(f"CLI edge-tts не сработал ({exc}), используем мягкий низкий резервный тон...")
 
-def _apply_start_delay_and_min_duration(
-    audio_path: str,
-    delay_sec: float,
-    min_duration_sec: float,
-) -> bool:
-    """Добавляет паузу в начале дорожки и при необходимости дотягивает тишиной до минимума."""
-    if not audio_path or not os.path.exists(audio_path):
-        return False
-
-    delay = max(0.0, float(delay_sec or 0.0))
-    target_min = max(0.5, float(min_duration_sec or 0.0))
-    cur_dur = get_audio_duration_sec(audio_path)
-
-    if delay <= 0.01 and cur_dur >= target_min - 0.05:
-        return True
-
-    tmp_out = str(Path(audio_path).with_name(Path(audio_path).stem + "_padded.wav"))
-    delay_ms = int(round(delay * 1000.0))
-    final_dur = max(target_min, cur_dur + delay)
-
-    filters: List[str] = ["aformat=sample_fmts=s16:sample_rates=44100:channel_layouts=mono"]
-    if delay_ms > 0:
-        filters.append(f"adelay={delay_ms}|{delay_ms}")
-    filters.append("apad")
-
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        audio_path,
-        "-af",
-        ",".join(filters),
-        "-t",
-        f"{final_dur:.2f}",
-        "-c:a",
-        "pcm_s16le",
-        tmp_out,
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    if res.returncode == 0 and os.path.exists(tmp_out) and os.path.getsize(tmp_out) > 200:
-        os.replace(tmp_out, audio_path)
-        return True
-
-    if os.path.exists(tmp_out):
-        try:
-            os.remove(tmp_out)
-        except Exception:
-            pass
-    return False
-
-
-def synthesize_voiceover(
-    text: str,
-    out_path: str,
-    min_duration_sec: float = 3.5,
-    voices: Optional[List[str]] = None,
-    rate: str = "+0%",
-    start_delay_sec: Optional[float] = None,
-) -> Tuple[str, float, str]:
-    """
-    Синтезирует озвучку сцены и возвращает (путь, длительность_сек, движок).
-    """
-    cleaned = clean_spoken_text(text) or "Продолжаем обзор"
-    voice_list = voices or [
-        os.environ.get("EDGE_TTS_VOICE", "ru-RU-DmitryNeural"),
-        "ru-RU-SvetlanaNeural",
-    ]
-    out_file = Path(out_path)
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-
-    if start_delay_sec is None:
-        env_delay = os.getenv("VOICE_START_DELAY_SEC", "1.0")
-        try:
-            delay_val = max(0.0, float(env_delay))
-        except ValueError:
-            delay_val = 1.0
-    else:
-        delay_val = max(0.0, float(start_delay_sec))
-
-    engine = "silent_fallback"
-    raw_mp3 = out_file.with_suffix(".mp3")
-
-    if _synth_edge_tts(cleaned, str(raw_mp3), voice_list, rate=rate):
-        engine = "edge_tts"
-    elif _synth_gtts(cleaned, str(raw_mp3), lang="ru"):
-        engine = "gtts_fallback"
-    else:
-        _make_silent_wav(str(out_file), duration_sec=max(min_duration_sec, delay_val + 2.5))
-        dur = get_audio_duration(str(out_file), fallback=max(min_duration_sec, 4.0))
-        return str(out_file), dur, engine
-
-    wav_path = out_file if out_file.suffix.lower() == ".wav" else out_file.with_suffix(".wav")
-    conv = subprocess.run(
+    dur = max(1.5, min(12.0, len(clean_text) * 0.065))
+    fade_out_st = max(0.0, dur - 0.2)
+    run_cmd(
         [
             "ffmpeg",
             "-y",
+            "-f",
+            "lavfi",
             "-i",
-            str(raw_mp3),
+            f"sine=frequency=118:sample_rate=44100:duration={dur:.2f}",
+            "-af",
+            f"volume=0.06,afade=t=in:st=0:d=0.15,afade=t=out:st={fade_out_st:.2f}:d=0.2",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "128k",
+            str(out_mp3),
+        ],
+        check=True,
+    )
+    return out_mp3.exists() and out_mp3.stat().st_size > 0
+
+
+def split_text_chunks(text: str, max_chunk_chars: int = 42) -> List[str]:
+    clean = re.sub(r"\s+", " ", (text or "")).strip()
+    if not clean:
+        return []
+    parts = re.split(r"(?<=[.!?…;:])\s+", clean)
+    chunks: List[str] = []
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        if len(part) <= max_chunk_chars:
+            chunks.append(part)
+        else:
+            words = part.split()
+            buf: List[str] = []
+            for word in words:
+                candidate = (" ".join(buf + [word])).strip()
+                if len(candidate) <= max_chunk_chars or not buf:
+                    buf.append(word)
+                else:
+                    chunks.append(" ".join(buf))
+                    buf = [word]
+            if buf:
+                chunks.append(" ".join(buf))
+    return chunks
+
+
+def wrap_subtitle_lines(text: str, max_chars_per_line: int = 23, max_lines: int = 2) -> List[str]:
+    words = re.sub(r"\s+", " ", (text or "")).strip().split()
+    if not words:
+        return []
+    lines: List[str] = []
+    cur: List[str] = []
+    for word in words:
+        candidate = (" ".join(cur + [word])).strip()
+        if len(candidate) <= max_chars_per_line or not cur:
+            cur.append(word)
+        else:
+            lines.append(" ".join(cur))
+            cur = [word]
+            if len(lines) >= max_lines:
+                break
+    if cur and len(lines) < max_lines:
+        lines.append(" ".join(cur))
+    elif cur and lines:
+        tail = " ".join(cur)
+        lines[-1] = (lines[-1] + " " + tail)[: max_chars_per_line + 8]
+    return lines
+
+
+def format_ass_time(seconds: float) -> str:
+    sec = max(0.0, float(seconds))
+    hours = int(sec // 3600)
+    minutes = int((sec % 3600) // 60)
+    rem = sec % 60.0
+    return f"{hours}:{minutes:02d}:{rem:05.2f}"
+
+
+def escape_ass_text(text: str) -> str:
+    return (text or "").replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+
+
+def build_voice_and_subtitles(
+    scenes: List[Dict[str, Any]],
+    work_dir: Path,
+    start_delay_sec: float = DEFAULT_VOICE_START_DELAY_SEC,
+    voice: Optional[str] = None,
+    rate: str = DEFAULT_VOICE_RATE,
+    pitch: str = DEFAULT_VOICE_PITCH,
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+) -> Tuple[Path, Path, List[float]]:
+    """
+    Собирает единую дорожку мужского голоса (ru-RU-DmitryNeural),
+    аккуратный ASS-файл субтитров без перекрытий между сценами и
+    возвращает (voice_wav, ass_path, actual_scene_durations).
+    """
+    active_voice = enforce_male_voice(voice)
+    audio_dir = work_dir / "voice_parts"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+
+    scene_segments: List[Path] = []
+    actual_durations: List[float] = []
+    subtitle_events: List[Tuple[float, float, str]] = []
+    timeline_cursor = 0.0
+
+    for idx, sc in enumerate(scenes):
+        sc_num = int(sc.get("scene_number") or (idx + 1))
+        planned_dur = float(sc.get("duration_sec") or sc.get("duration") or 6.0)
+        planned_dur = max(2.0, min(20.0, planned_dur))
+
+        voice_text = str(sc.get("voiceover") or sc.get("text") or sc.get("caption") or "").strip()
+        sub_text = str(sc.get("caption") or voice_text).strip()
+
+        delay = max(0.0, float(start_delay_sec)) if idx == 0 else 0.12
+        raw_mp3 = audio_dir / f"scene_{sc_num:02d}_raw.mp3"
+        seg_wav = audio_dir / f"scene_{sc_num:02d}_seg.wav"
+
+        speech_dur = 0.0
+        if voice_text and synthesize_tts_edge(
+            voice_text, raw_mp3, voice=active_voice, rate=rate, pitch=pitch
+        ):
+            speech_dur = get_media_duration(raw_mp3)
+
+        seg_dur = max(planned_dur, delay + speech_dur + 0.35)
+        actual_durations.append(seg_dur)
+
+        if speech_dur > 0.05 and raw_mp3.exists():
+            delay_ms = int(round(delay * 1000))
+            run_cmd(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    str(raw_mp3),
+                    "-af",
+                    (
+                        f"adelay={delay_ms}|{delay_ms},"
+                        f"apad=whole_dur={seg_dur:.3f},"
+                        "aresample=44100,aformat=sample_fmts=s16:channel_layouts=mono"
+                    ),
+                    "-t",
+                    f"{seg_dur:.3f}",
+                    str(seg_wav),
+                ],
+                check=True,
+            )
+        else:
+            run_cmd(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"anullsrc=r=44100:cl=mono:d={seg_dur:.3f}",
+                    "-t",
+                    f"{seg_dur:.3f}",
+                    str(seg_wav),
+                ],
+                check=True,
+            )
+
+        scene_segments.append(seg_wav)
+
+        if sub_text:
+            chunks = split_text_chunks(sub_text, max_chunk_chars=42)
+            if not chunks:
+                chunks = [sub_text[:44]]
+            scene_start = timeline_cursor
+            scene_end = timeline_cursor + seg_dur
+            speech_start = min(scene_end - 0.5, scene_start + delay)
+            avail_window = max(0.7, (scene_end - 0.10) - speech_start)
+            step = avail_window / len(chunks)
+
+            for c_idx, chunk in enumerate(chunks):
+                ev_start = max(scene_start + 0.05, speech_start + c_idx * step)
+                ev_end = min(scene_end - 0.06, ev_start + max(0.65, step - 0.05))
+                if ev_end > ev_start + 0.15:
+                    lines = wrap_subtitle_lines(chunk, max_chars_per_line=23, max_lines=2)
+                    rendered = "\\N".join(escape_ass_text(line) for line in lines)
+                    subtitle_events.append((ev_start, ev_end, rendered))
+
+        timeline_cursor += seg_dur
+
+    concat_list = audio_dir / "voice_concat.txt"
+    with concat_list.open("w", encoding="utf-8") as f:
+        for seg_path in scene_segments:
+            f.write(f"file '{seg_path.as_posix()}'\n")
+
+    voice_wav = work_dir / "voice_track.wav"
+    run_cmd(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-c:a",
+            "pcm_s16le",
             "-ar",
             "44100",
             "-ac",
             "1",
-            "-c:a",
-            "pcm_s16le",
-            str(wav_path),
+            str(voice_wav),
         ],
-        capture_output=True,
-        text=True,
-        timeout=30,
+        check=True,
     )
-    target_path = str(wav_path) if (conv.returncode == 0 and wav_path.exists() and wav_path.stat().st_size > 200) else str(raw_mp3)
 
-    if target_path.lower().endswith(".wav"):
-        _apply_start_delay_and_min_duration(target_path, delay_sec=delay_val, min_duration_sec=min_duration_sec)
-
-    dur = get_audio_duration(target_path, fallback=max(min_duration_sec, 4.0))
-    return target_path, dur, engine
-
-
-def make_scene_audio(
-    text: str,
-    out_path: str,
-    duration_sec: float = 6.0,
-    is_first_scene: bool = False,
-) -> Tuple[str, float, str]:
-    """Удобная обёртка для генерации аудио одной сцены (с паузой на старте только в 1-й сцене)."""
-    delay = None if is_first_scene else 0.0
-    return synthesize_voiceover(
-        text=text,
-        out_path=out_path,
-        min_duration_sec=duration_sec,
-        start_delay_sec=delay,
+    ass_path = work_dir / "subtitles.ass"
+    ass_header = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        f"PlayResX: {int(width)}\n"
+        f"PlayResY: {int(height)}\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Arial,54,&H00FFFFFF,&H0000FFFF,&H00141414,&H88101010,"
+        "-1,0,0,0,100,100,0,0,3,14,0,2,70,70,230,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
+    event_lines: List[str] = []
+    for st, en, txt in subtitle_events:
+        event_lines.append(
+            f"Dialogue: 0,{format_ass_time(st)},{format_ass_time(en)},Default,,0,0,0,,{txt}"
+        )
+
+    ass_path.write_text(ass_header + "\n".join(event_lines) + "\n", encoding="utf-8")
+    return voice_wav, ass_path, actual_durations
